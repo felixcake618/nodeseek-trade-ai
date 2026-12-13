@@ -1,0 +1,83 @@
+# NodeSeek 交易帖 AI 分析与格式化助手
+
+在 [NodeSeek](https://www.nodeseek.com/) 交易帖里，一键查看报价、续费、剩余价值、溢折价和过户条件。支持出售、求购、租赁、置换、多商品及打包交易。
+
+**[安装脚本](https://raw.githubusercontent.com/felixcake618/nodeseek-trade-ai/main/nodeseek-trade-ai.user.js)** · [数据与隐私](#数据与隐私) · [更新记录](./CHANGELOG.md) · [反馈问题](https://github.com/felixcake618/nodeseek-trade-ai/issues)
+
+![出售帖分析示例，标价 ¥150，剩余价值 ¥195.66，折价 ¥45.66](./docs/example.png)
+
+需要 Tampermonkey 和自己的 **AI API Key**，无需部署后端或单独申请搜索 Key。打开帖子不会调用 AI。点击分析后，脚本会将帖子内容和默认启用的截图、楼主回复等发送给所选服务商。测试连接和分析都可能产生 API 费用。
+
+## 安装与首次使用
+
+1. 安装 [Tampermonkey](https://www.tampermonkey.net/)，按浏览器提示启用用户脚本。
+2. 点击上方 **安装脚本**，在篡改猴中确认安装。如果只看到源码，可新建脚本，用[完整源码](./nodeseek-trade-ai.user.js)替换模板后保存。升级时请更新已有脚本，避免重复安装。
+3. 刷新 NodeSeek 页面，打开篡改猴菜单中的 **插件设置**。选择服务商，核对 API 地址和模型，再输入该服务商的 Key。
+4. 点击 **测试连接**。成功后点击 **保存**。测试只发送简短文本，不发送帖子、图片或搜索工具。图片能力需在含图帖子上单独验证。
+5. 打开交易帖，点击 **AI 解析交易帖**。如果没看到操作栏，可从篡改猴菜单选择 **解析当前帖子**。计算过程可在 **分析历史与明细** 中查看。
+
+### 选择服务商和模型
+
+| 服务商 | API Base URL | 脚本预设模型 |
+| --- | --- | --- |
+| [DeepSeek 官方](https://api-docs.deepseek.com/zh-cn/) | `https://api.deepseek.com` | `deepseek-flash` |
+| [OpenAI 官方](https://developers.openai.com/api/docs/models/gpt-4.1-mini) | `https://api.openai.com/v1` | `gpt-4.1-mini` |
+| [OpenRouter](https://openrouter.ai/docs/quickstart) | `https://openrouter.ai/api/v1` | `openai/gpt-4.1-mini` |
+| 自定义网关 | 例如 `https://relay.example.com/v1` | 由网关提供 |
+
+默认选用 DeepSeek。模型可用性和价格以服务商及账号权限为准。纯文本模型请关闭「读取主楼截图」。
+
+自定义网关需兼容 Chat Completions。请使用可信的 HTTPS 地址，可填写以 `/v1` 结尾的地址或完整的 `/chat/completions` 路径。请勿把 Key 写在 URL 中。更换请求地址后需重新填写匹配的 Key。
+
+<details>
+<summary>查看默认设置截图</summary>
+
+![首次打开设置时的默认选项](./docs/settings.png)
+
+</details>
+
+### 自定义域名被拒绝时
+
+部分版本的篡改猴会直接拒绝白名单外的域名。如果提示 `@connect` 或「无权访问」，请打开篡改猴管理面板，选中本脚本，进入 **设置 → XHR 安全 → 用户域名白名单 → 添加**。只填写已核实的主机名，例如 `relay.example.com`，然后刷新帖子再试。无需给所有脚本或所有域名放行。图片来源也可能受到此限制。参见 [Tampermonkey 跨域授权说明](https://www.tampermonkey.net/documentation.php?q=connect)。
+
+### 可选联网补全
+
+新安装默认关闭。仅当自定义网关同时支持模型工具调用和 `/v1/search/web-search` 接口时开启。脚本会根据报告和参数完整度决定是否提供工具，模型可按需发起查询，可能增加耗时和费用。三个内置服务商直连均跳过该工具。社区机型库、测评报告、汇率和图片读取独立于此开关。
+
+## 如何阅读卡片
+
+- **报价与余额**　明确的成交价、改价和总价优先。续费、标称残值、实际余额、额外 Push 费用和中介费分别处理。免费赠送和未明盘分别显示。求购预算与目标溢价分开。
+- **估算与租赁**　按残值与溢折价推算的金额标为“估算总价”。截图日期、汇率和账期可能造成差异，请核对原帖明盘。含手续费的总支出按扣费后的机器价计算溢价。租金按周期展示，单独出租不推算整机溢价。
+- **周期与残值**　到期后新费率不用于本期估值。按到期日推算月付账期，短月取月末，完整预付月份单独累计。仅有剩余天数的月付按 30 天估算。注明固定天数时按指定周期计算。按量扣费（PAYG）区分余额与可用天数，含续费交付和未付账单单独处理。
+- **多机与来源**　区分分售、打包、候选及已售机器。结合正文、截图、首页楼主回复，以及帖内 NodeQuality、TcpQuality 和 Check.Place 报告。留意「实测」「截图」「卖家称」「参考」等来源提示。参考续费不参与确定性残值计算。
+- **缓存**　点击「查看 AI 解析」会复用已有结果，按当天日期和汇率在本地重算，不重复调用 AI。楼主新增回复后，如需纳入补充内容，点击右上角的「重新分析」，这会再次请求 AI，可能产生费用。汇率缓存 12 小时，社区机型库缓存 24 小时。
+
+## 数据与隐私
+
+分析前请检查帖子是否含联系方式、订单号、IP 地址或其他不宜发送的内容。可单独关闭截图、楼主回复、报告和机型库。文字和图片可能保留原始信息。第三方如何存储、处理数据取决于其服务条款。
+
+| 去向 | 发送的数据及用途 |
+| --- | --- |
+| 选定的 AI 服务商或网关 | API Key 用于认证。分析时发送标题、正文、帖子上下文，以及启用的截图、回复、报告摘要和机型库参考。图片默认本地缩放后发送，外链模式直接发送图片 URL |
+| 自定义搜索网关 | 启用且发生调用时，使用同一网关的 Key 提交模型生成的查询词 |
+| `nsit-machine-catalog.ruoqianfengshao.workers.dev` | 查询从帖子中提取的厂商、机型等关键词 |
+| `nodequality.com`、`nodequality.org`、`tcpquality.ibsgss.uk`、`report.check.place` | 访问帖内报告链接。读取 NQ 时可能短暂打开后台标签页 |
+| `open.er-api.com`、`cdn.jsdelivr.net` | 获取公开汇率 |
+| NodeSeek 和图片来源 | 访问主楼图片链接，图片下载请求可能带 NodeSeek 来源信息 |
+
+内置 API 域名为 `api.deepseek.com`、`api.openai.com`、`openrouter.ai`。脚本声明的站点及图片域名包括 `nodeseek.com`、`cdn.nodeseek.com`、`img.nodeseek.com`、`nodeimage.com`、`cdn.nodeimage.com`、`image.dooo.ng`、`s1.imagehub.cc`、`111666.best`、`i.111666.best`、`s2.loli.net`、`i.imgur.com`、`p.sda1.dev`、`postimg.cc`、`files.catbox.moe`、`img.picui.cn`、`tc.z.wiki` 和 `i.ibb.co`。实际请求取决于帖子和设置。
+
+配置、Key、分析历史和缓存由脚本管理器在本地保存。已保存的 Key 不回填到设置框。在设置中点击「清除」后保存可移除 Key。「清除缓存与刷新汇率」清理各项缓存，分析历史可在历史页单独清除。分享问题截图时请隐藏敏感信息。
+
+## 开发与许可
+
+使用近期 Node.js 运行测试，无需安装 npm 依赖。
+
+```sh
+node --check nodeseek-trade-ai.user.js
+node --test tests/trade-analyzer.test.mjs
+```
+
+项目采用 [MIT 许可证](./LICENSE)。如遇解析错误，欢迎在 [Issues](https://github.com/felixcake618/nodeseek-trade-ai/issues) 提供脚本版本、模型名称、脱敏后的原文片段、实际结果和预期结果。请勿提交 Key 或完整请求日志。
+
+AI 可能误读图片、价格和交易条件。请在付款前核对原帖、账单、过户规则和卖家身份。脚本不提供担保，与 NodeSeek 官方无隶属关系。

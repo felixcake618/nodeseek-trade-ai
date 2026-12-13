@@ -2186,3 +2186,70 @@ test('including transfer does not waive an independent unclassified charge', () 
   assert.equal(d.computed.extraFee,20);
   assert.equal(d.computed.extraFeeType,'other');
 });
+
+const tradeNotice = '检测到楼主用户等级在lv1以下，交易需要通过中介，禁止发起拼车';
+
+test('line metrics move out of IP quality without losing route, provenance or risk flags', () => {
+  for (const metric of ['回程零丢包81，丢包9', '重传率3%', '延迟76ms', '抖动18ms']) {
+    const raw = {specs:{route:'三网直连',ip_quality:'实测：'+metric},pitfalls:['流量少','广播IP']};
+    const ev = api.evaluateTradeAnalysis({trade_type:'sell',deals:[{servers:[raw]}]},'2026-12-13',FX,'',{reportTypes:['TQ']});
+    const sp = ev.deals[0].servers[0].specs;
+    assert.equal(sp.ipQuality,null);
+    assert.equal(sp.route,'三网直连；实测：'+metric);
+    assert.deepEqual(ev.pitfalls,['流量少','广播IP']);
+  }
+});
+
+test('mixed IP and line evidence keeps negatives, platform unlock and separate server scope', () => {
+  const servers = [{specs:{ip_quality:'卖家称未送中，回程绕路，低风险',unlock:'仅自制'}},
+    {specs:{ip_quality:'原生IP，未被墙',route:'直连'}}];
+  const [a,b] = api.evaluateTradeAnalysis({deals:[{servers}]},'2026-12-13',FX).deals[0].servers;
+  assert.equal(a.specs.ipQuality,'卖家称未送中，低风险');
+  assert.equal(a.specs.route,'卖家称回程绕路');
+  assert.equal(a.specs.unlock,'仅自制');
+  assert.equal(b.specs.route,'直连');
+  assert.equal(b.specs.ipQuality,'原生IP，未被墙');
+});
+
+test('local notice replaces copied fragments across scopes but preserves concrete restrictions', () => {
+  const ev = api.evaluateTradeAnalysis({trade_type:'sell',pitfalls:[tradeNotice],deals:[{
+    pitfalls:['需通过中介交易','低等级需中介'],servers:[{pitfalls:['禁止发起拼车','中介需实名','0级私聊不了']}]
+  }]},'2026-12-13',FX,tradeNotice);
+  assert.deepEqual(ev.pitfalls,['低等级楼主(需走中介)','中介需实名','0级私聊不了']);
+  assert.equal(ev.deals[0].computed.escrow.payer,'unknown');
+  assert.doesNotMatch(api.buildUserPrompt({siteNotice:tradeNotice},'2026-12-13'),/禁止发起拼车|用户等级/);
+  const group = api.evaluateTradeAnalysis({trade_type:'group_buy',deals:[{}]},'2026-12-13',FX,tradeNotice);
+  assert.ok(group.pitfalls.includes('禁止发起拼车'));
+});
+
+test('cached buyer conditions keep their scope and do not become seller risks', () => {
+  const ev = api.evaluateTradeAnalysis({trade_type:'buy',deals:[
+    {trade_type:'buy',pitfalls:['要求IP干净没被墙','要求流媒体解锁正常','无法改邮箱'],servers:[{specs:{ip_quality:'卖家要求IP干净'}}]},
+    {trade_type:'sell',pitfalls:['要求IP干净没被墙'],servers:[{}]}
+  ]},'2026-12-13',FX);
+  assert.deepEqual(ev.deals[0].requirements,['要求IP干净没被墙','要求流媒体解锁正常']);
+  assert.deepEqual(ev.deals[0].pitfalls,['无法改邮箱']);
+  assert.equal(ev.deals[0].servers[0].specs.ipQuality,'买家要求IP干净');
+  assert.deepEqual(ev.deals[1].pitfalls,['要求IP干净没被墙']);
+});
+
+test('suppress matching fee paraphrases only when the payer is shown', () => {
+  for (const term of ['选择中介不包中介费','中介费买家自理','中介费买家承担','中介费买家出']) {
+    const data={trade_type:'sell',pitfalls:[term,'包过户或包中介二选一'],deals:[{servers:[{}]}]};
+    const ev=api.evaluateTradeAnalysis(data,'2026-12-13',FX,'',{postText:'不含中介'});
+    assert.deepEqual(ev.pitfalls,['包过户或包中介二选一']);
+    assert.ok(api.evaluateTradeAnalysis(data,'2026-12-13',FX).pitfalls.includes(term));
+  }
+});
+
+test('shared buy conditions appear once, explicit transfer and real limitations stay distinct', () => {
+  const ev = api.evaluateTradeAnalysis({trade_type:'buy',transfer_method:'改邮',pitfalls:['要求IP未被墙','需改邮箱过户'],
+    deals:[{pitfalls:['要求IP未被墙','要求解锁正常'],servers:[{pitfalls:['要求解锁正常','需改邮后等待一天']}]},
+      {servers:[{pitfalls:['要求IP未被墙']}]}]},'2026-12-13',FX);
+  assert.deepEqual(ev.requirements,['要求IP未被墙']);
+  assert.deepEqual(ev.deals[0].requirements,['要求解锁正常']);
+  assert.deepEqual(ev.deals[0].servers[0].requirements,[]);
+  assert.deepEqual(ev.deals[1].servers[0].requirements,[]);
+  assert.deepEqual(ev.deals[0].servers[0].pitfalls,['需改邮后等待一天']);
+  assert.deepEqual(ev.pitfalls,[]);
+});

@@ -1,8 +1,8 @@
-# NodeSeek 交易帖 AI 分析与格式化助手
+# Nodeseek交易助手
 
 在 [NodeSeek](https://www.nodeseek.com/) 交易帖里，一键查看报价、续费、剩余价值、溢折价和过户条件。支持出售、求购、租赁、置换、多商品及打包交易。
 
-**[安装脚本](https://raw.githubusercontent.com/felixcake618/nodeseek-trade-ai/main/nodeseek-trade-ai.user.js)** · [数据与隐私](#数据与隐私) · [更新记录](./CHANGELOG.md) · [反馈问题](https://github.com/felixcake618/nodeseek-trade-ai/issues)
+**[油叉安装](https://greasyfork.org/zh-CN/scripts/610644)** · **[GitHub 安装](https://raw.githubusercontent.com/felixcake618/nodeseek-trade-ai/main/nodeseek-trade-ai.user.js)** · [数据与隐私](#数据与隐私) · [更新记录](./CHANGELOG.md) · [反馈问题](https://github.com/felixcake618/nodeseek-trade-ai/issues)
 
 ![出售帖分析示例，标价 ¥150，折价 ¥45.66，线路栏展示 TQ 实测延迟和丢包](./docs/example.png)
 
@@ -11,7 +11,7 @@
 ## 安装与首次使用
 
 1. 安装 [Tampermonkey](https://www.tampermonkey.net/)，按浏览器提示启用用户脚本。
-2. 点击上方 **安装脚本**，在篡改猴中确认安装。如果只看到源码，可新建脚本，用[完整源码](./nodeseek-trade-ai.user.js)替换模板后保存。升级时请更新已有脚本，避免重复安装。
+2. 从上方任选一个渠道安装，在篡改猴中确认安装。如果只看到源码，可新建脚本，用[完整源码](./nodeseek-trade-ai.user.js)替换模板后保存。旧版用户请在脚本管理器中更新已有脚本，避免因更名或切换安装渠道而重复安装。
 3. 刷新 NodeSeek 页面，打开篡改猴菜单中的 **插件设置**。选择服务商，核对 API 地址和模型，再输入该服务商的 Key。
 4. 点击 **测试连接**。成功后点击 **保存**。测试只发送简短文本，不发送帖子、图片或搜索工具。图片能力需在含图帖子上单独验证。
 5. 打开交易帖，点击右侧 **查看 AI 解析** 生成卡片。如果没看到操作栏，可从篡改猴菜单选择 **解析当前帖子**。计算过程可在 **分析历史与明细** 中查看。

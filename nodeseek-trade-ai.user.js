@@ -1,11 +1,11 @@
 // ==UserScript==
-// @name         NodeSeek 交易帖 AI 分析与格式化助手
+// @name         Nodeseek交易助手
 // @namespace    https://github.com/nodeseek-trade-ai
-// @version      0.9.7
+// @version      0.9.8
 // @description  按需分析 NodeSeek 交易帖正文、截图、楼主回复和测评报告，在帖内展示报价、续费、剩余价值、溢折价及过户条件。需自备 AI API Key。
 // @homepageURL  https://github.com/felixcake618/nodeseek-trade-ai
 // @supportURL   https://github.com/felixcake618/nodeseek-trade-ai/issues
-// @author       NodeSeek Trade AI contributors
+// @author       Nodeseek交易助手 contributors
 // @license      MIT
 // @match        https://www.nodeseek.com/*
 // @match        https://nodeseek.com/*

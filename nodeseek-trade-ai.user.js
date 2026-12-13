@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NodeSeek 交易帖 AI 分析与格式化助手
 // @namespace    https://github.com/nodeseek-trade-ai
-// @version      0.9.4
+// @version      0.9.5
 // @description  按需分析 NodeSeek 交易帖正文、截图、楼主回复和测评报告，在帖内展示报价、续费、剩余价值、溢折价及过户条件。需自备 AI API Key。
 // @homepageURL  https://github.com/felixcake618/nodeseek-trade-ai
 // @supportURL   https://github.com/felixcake618/nodeseek-trade-ai/issues
@@ -3270,7 +3270,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      padding: 6px 10px;
+      padding: 6px 11px;
       background: var(--bg-bar);
       border: 1px solid var(--border);
       border-radius: 6px;
@@ -3284,6 +3284,9 @@
       min-width: 0;
       flex-wrap: wrap;
     }
+
+    .analysis-actions { margin-left: auto; flex: none; flex-wrap: nowrap; gap: 2px; }
+    .analysis-actions [aria-expanded="false"] .ico { transform: rotate(180deg); }
 
     .btn {
       appearance: none;
@@ -3673,17 +3676,18 @@
     let hostEl = null;
     let shadow = null;
     let state = {
-      view: 'idle', // 'idle' | 'loading' | 'ready' | 'error'
+      view: 'idle', // 'idle' | 'loading' | 'ready' | 'collapsed' | 'error'
       detachedModalOnly: false,
       progress: '',
       error: '',
-      hasCached: false,
       evaluated: null,
       modalOpen: false,
       modalTab: 'settings',
       clearApiKey: false,
       testStatus: '',
     };
+
+    const cachePrefix = (p) => `v80_${p.postId}_`;
 
     function getCacheKey(p) {
       const repSig = [...(p.reportUrls?.nq || []), ...(p.reportUrls?.tq || []), ...(p.reportUrls?.checkplace || [])]
@@ -3699,7 +3703,7 @@
         config.includeImages ? 'img1' : 'img0',
         config.model,
       ].join('::');
-      return `v80_${p.postId}_${hashString(sig)}`;
+      return cachePrefix(p) + hashString(sig);
     }
 
     function buildPostFullText(p) {
@@ -3726,11 +3730,16 @@
       syncTheme();
     }
 
-    function mount(forceMount = false) {
+    function mount(forceMount = false, waitForContent = false) {
       if (!/\/post-\d+/.test(location.pathname)) return false;
       post = extractNodeSeekPost();
       if (!post.opArticle && !post.bodyText) return false;
       if (!forceMount && !post.isTradeCategory) return false;
+
+      const cache = loadPostCache();
+      const cached = cache[getCacheKey(post)]?.rawAnalysis;
+      // A late trade notice or image can change the key. Reuse boot's single retry.
+      if (waitForContent && !cached && Object.keys(cache).some(key => key.startsWith(cachePrefix(post)))) return false;
 
       if (hostEl && state.detachedModalOnly) {
         hostEl.remove();
@@ -3744,8 +3753,7 @@
         ensureClosedShadowHost(post.postRoot, post.postRoot.firstChild);
       }
 
-      const cache = loadPostCache();
-      state.hasCached = Boolean(cache[getCacheKey(post)]?.rawAnalysis);
+      state.view = cached ? 'collapsed' : 'idle';
       render();
       return true;
     }
@@ -3769,7 +3777,6 @@
             ...state,
             view: 'ready',
             error: '',
-            hasCached: true,
             evaluated: evaluateTradeAnalysis(
               cachedEntry.rawAnalysis,
               formatDateYmd(),
@@ -3778,6 +3785,12 @@
               { ...cachedEntry.sources, postText: buildPostFullText(post) }
             ),
           };
+          render();
+          return;
+        }
+        // Expanding a stale toolbar must never start a paid analysis.
+        if (state.view === 'collapsed') {
+          state.view = 'idle';
           render();
           return;
         }
@@ -3897,7 +3910,7 @@
           formulaText: formulaLines.join('\n'),
         });
 
-        state = { ...state, view: 'ready', progress: '', error: '', hasCached: true, evaluated };
+        state = { ...state, view: 'ready', progress: '', error: '', evaluated };
         render();
       } catch (err) {
         state = { ...state, view: 'error', progress: '', error: err?.message || '解析失败' };
@@ -4286,6 +4299,19 @@
       `;
     }
 
+    function renderActions() {
+      const expanded = state.view === 'ready';
+      const label = expanded ? '收起' : '展开';
+      return `
+        <div class="bar-right analysis-actions">
+          ${state.view === 'idle'
+            ? `<button class="btn btn-primary" id="nsta-analyze">${SVG_ICONS.sparkle}查看 AI 解析</button>`
+            : `<button class="btn-icon" id="nsta-reanalyze" title="重新分析" aria-label="重新分析">${SVG_ICONS.refresh}</button>
+               <button class="btn-icon" id="nsta-collapse" title="${label}" aria-label="${label}" aria-expanded="${expanded}">${SVG_ICONS.collapse}</button>`}
+        </div>
+      `;
+    }
+
     function renderMain() {
       if (state.detachedModalOnly) return '';
 
@@ -4355,10 +4381,7 @@
           <div class="panel">
             <div class="panel-head">
               <div class="tags">${headTags.join('')}</div>
-              <div class="bar-right" style="gap:2px;">
-                <button class="btn-icon" id="nsta-reanalyze" title="重新分析" aria-label="重新分析">${SVG_ICONS.refresh}</button>
-                <button class="btn-icon" id="nsta-collapse" title="收起" aria-label="收起">${SVG_ICONS.collapse}</button>
-              </div>
+              ${renderActions()}
             </div>
             ${ev.deals.map((d, idx) => renderDeal(d, idx, ev.deals.length, ev.tradeType, headTransfer ? null : d.computed.transferDisplay, ev.hasMixedTradeTypes)).join('') || '<div class="servers" style="color:var(--text-3);">未识别到具体服务器交易信息</div>'}
             ${footerHtml}
@@ -4376,14 +4399,12 @@
       if (tqCount > 0 && config.useReportFetch) hints.push('含 TQ 报告');
       if (cpCount > 0 && config.useReportFetch) hints.push('含 Check.Place 报告');
 
-      const actionLabel = state.hasCached ? '查看 AI 解析' : 'AI 解析交易帖';
       return `
         <div class="bar">
           <div class="bar-left">
-            <button class="btn btn-primary" id="nsta-analyze">${SVG_ICONS.sparkle}${actionLabel}</button>
-            ${state.hasCached ? `<button class="btn-icon" id="nsta-reanalyze" title="重新分析" aria-label="重新分析">${SVG_ICONS.refresh}</button>` : ''}
             ${hints.length ? `<span style="font-size:11.5px;color:var(--text-3);">${escapeHtml(hints.join(' · '))}</span>` : ''}
           </div>
+          ${renderActions()}
         </div>
       `;
     }
@@ -4423,7 +4444,8 @@
       rootEl.querySelector('#nsta-analyze')?.addEventListener('click', () => showFromCacheOrAnalyze(false));
       rootEl.querySelector('#nsta-reanalyze')?.addEventListener('click', () => showFromCacheOrAnalyze(true));
       rootEl.querySelector('#nsta-collapse')?.addEventListener('click', () => {
-        state.view = 'idle';
+        if (state.view === 'collapsed' && !state.evaluated) return showFromCacheOrAnalyze();
+        state.view = state.view === 'ready' ? 'collapsed' : 'ready';
         render();
       });
       rootEl.querySelector('#nsta-open-settings')?.addEventListener('click', () => {
@@ -4480,7 +4502,10 @@
       rootEl.querySelector('#nsta-clear-history')?.addEventListener('click', () => {
         GM_deleteValue(STORAGE_KEYS.HISTORY);
         GM_deleteValue(STORAGE_KEYS.POST_CACHE);
-        state.hasCached = false;
+        if (state.view === 'collapsed' || state.view === 'ready') {
+          state.view = 'idle';
+          state.evaluated = null;
+        }
         render();
       });
 
@@ -4596,7 +4621,7 @@
 
   function boot() {
     if (/\/post-\d+/.test(location.pathname)) {
-      if (!controller.mount(false)) {
+      if (!controller.mount(false, true)) {
         setTimeout(() => controller.mount(false), 600);
       }
     }

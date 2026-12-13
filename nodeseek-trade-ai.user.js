@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Nodeseek交易助手
 // @namespace    https://github.com/nodeseek-trade-ai
-// @version      0.9.8
+// @version      0.9.9
 // @description  按需分析 NodeSeek 交易帖正文、截图、楼主回复和测评报告，在帖内展示报价、续费、剩余价值、溢折价及过户条件。需自备 AI API Key。
 // @homepageURL  https://github.com/felixcake618/nodeseek-trade-ai
 // @supportURL   https://github.com/felixcake618/nodeseek-trade-ai/issues
@@ -45,6 +45,7 @@
 // @connect      img.picui.cn
 // @connect      tc.z.wiki
 // @connect      i.ibb.co
+// @connect      *
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -2634,9 +2635,9 @@
         onload: (res) => resolve(res),
         onerror: (err) => {
           const message = String(err?.error || '网络请求失败');
-          if (!/@connect/i.test(message)) return reject(new Error(message));
+          if (!/@connect|request was blocked by the user/i.test(message)) return reject(new Error(message));
           const host = new URL(options.url).hostname;
-          const accessError = new Error(`无权访问 ${host}。请在篡改猴中打开本脚本的设置，在「XHR 安全 → 用户域名白名单」添加可信域名后刷新页面。`);
+          const accessError = new Error(`未获准访问 ${host}。如信任该域名，请重试并在篡改猴弹窗中选择「总是允许此域名」。若曾永久拒绝，请先在本脚本的「XHR 安全」设置中撤销拒绝。`);
           accessError.blockedHost = host;
           reject(accessError);
         },
@@ -4357,7 +4358,7 @@
           <div class="field">
             <label>API Base URL（OpenAI-Compatible）</label>
             <input type="text" id="cfg-base-url" value="${escapeHtml(cfg.apiBaseUrl)}" placeholder="https://relay.example.com/v1">
-            <small id="nsta-gateway-note" hidden>请先核对域名。自定义网关可能需要在脚本设置的「XHR 安全 → 用户域名白名单」中单独授权。</small>
+            <small id="nsta-gateway-note" hidden>首次连接时，请核对篡改猴弹窗中的网关域名，确认可信后选择「总是允许此域名」。无需允许全部域名。</small>
           </div>
           <div class="field">
             <label style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
@@ -4701,7 +4702,8 @@
         try {
           const draft = readSettingsForm(rootEl);
           btn.disabled = true;
-          updateTestStatusInPlace(`测试中 (${draft.model})…`);
+          const host = validApiUrl(draft.apiBaseUrl).hostname;
+          updateTestStatusInPlace(`正在测试 ${host} (${draft.model})…`);
           const { meta } = await testConnection(draft);
           updateTestStatusInPlace(`连接成功：${meta.model} (${(meta.elapsedMs / 1000).toFixed(2)}s)`);
         } catch (err) {

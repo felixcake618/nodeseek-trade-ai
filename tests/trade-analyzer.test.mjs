@@ -437,12 +437,11 @@ test('evaluateTradeAnalysis does not sum alternative candidate residuals into as
   assert.equal(d.servers[1].computed.estimatedBudgetCny, 30.51);
 });
 
-test('userscript enforces closed Shadow DOM, never prefills API key into DOM, avoids @connect *, and preserves unsaved form during test-conn', () => {
+test('userscript enforces closed Shadow DOM, never prefills API key into DOM, and preserves unsaved form during test-conn', () => {
   const src = fs.readFileSync(new URL('../nodeseek-trade-ai.user.js', import.meta.url), 'utf8');
   assert.match(src, /attachShadow\(\{\s*mode:\s*'closed'\s*\}\)/);
   assert.doesNotMatch(src, /attachShadow\(\{\s*mode:\s*'open'\s*\}\)/);
   assert.doesNotMatch(src, /id="cfg-api-key"[^>]*value="\$\{escapeHtml\(cfg\.apiKey\)\}"/);
-  assert.doesNotMatch(src, /^\/\/\s*@connect\s+\*\s*$/m);
   const testConnBlock = src.slice(src.indexOf("querySelector('#nsta-test-conn')"), src.indexOf('return {\n      mount,'));
   assert.doesNotMatch(testConnBlock, /\brender\(\)/);
   assert.match(testConnBlock, /updateTestStatusInPlace/);
@@ -1454,11 +1453,35 @@ test('free raffle keeps one participation condition and no low-level escrow remi
   assert.ok(paid.pitfalls.includes('低等级楼主(需走中介)'));
 });
 
-test('verified image hosts are explicit without wildcard grants', () => {
+test('Tampermonkey can prompt for custom gateways while known hosts remain explicit', () => {
   const script = fs.readFileSync(new URL('../nodeseek-trade-ai.user.js', import.meta.url),'utf8');
   const hosts = [...script.matchAll(/^\/\/ @connect\s+(\S+)/gm)].map(m=>m[1]);
-  for (const host of ['cdn.nodeimage.com','i.ibb.co','111666.best']) assert.ok(hosts.includes(host));
-  assert.ok(!hosts.includes('*'));
+  for (const host of ['api.deepseek.com','api.openai.com','openrouter.ai','cdn.nodeimage.com','i.ibb.co','111666.best']) assert.ok(hosts.includes(host));
+  assert.equal(hosts.filter(h => h === '*').length, 1);
+  assert.match(script, /id="nsta-gateway-note"[^>]*>[^<]*总是允许此域名/);
+});
+
+test('custom gateway permission errors show just the host and do not retry or mask network failures', async t => {
+  const config = { ...api.DEFAULT_CONFIG, apiBaseUrl: 'https://relay.example.com/private/v1', apiKey: 'placeholder' };
+  let calls = 0;
+  let error;
+  globalThis.GM_xmlhttpRequest = opts => {
+    calls++;
+    opts.onerror({ error });
+  };
+  t.after(() => { delete globalThis.GM_xmlhttpRequest; });
+  for (const reason of ['URL is not permitted by @connect', 'Request was blocked by the user']) {
+    error = `Refused to connect to "${config.apiBaseUrl}/chat/completions": ${reason}`;
+    await assert.rejects(api.testConnection(config), e => {
+      assert.equal(e.blockedHost, 'relay.example.com');
+      assert.match(e.message, /relay[.]example[.]com.*总是允许此域名/);
+      assert.doesNotMatch(e.message, /private|placeholder/);
+      return true;
+    });
+  }
+  error = 'Network offline';
+  await assert.rejects(api.testConnection(config), { message: error });
+  assert.equal(calls, 3);
 });
 
 test('a single current title offer survives a negotiable body but cannot replace another quote', () => {

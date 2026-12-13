@@ -2253,3 +2253,203 @@ test('shared buy conditions appear once, explicit transfer and real limitations 
   assert.deepEqual(ev.deals[0].servers[0].pitfalls,['需改邮后等待一天']);
   assert.deepEqual(ev.pitfalls,[]);
 });
+
+test('negated original-email phrases never normalize to 原邮', () => {
+  assert.equal(api.normalizeTransferMethod('无原邮，账密交付', '无原油,账密交付', true), '账密交付');
+  assert.equal(api.normalizeTransferMethod('非原邮，可改邮', '非原邮，改邮出', true), '改邮');
+  assert.equal(api.normalizeTransferMethod('无原油', '无原油', true), null);
+  assert.equal(api.normalizeTransferMethod('改邮', '无原油,账密交付', true), '账密交付');
+  assert.equal(api.normalizeTransferMethod('改邮', '不带原邮，账密交付', true), '账密交付');
+  assert.equal(api.normalizeTransferMethod('改邮', '带Outlook原邮出', true), '原邮');
+});
+
+test('prefix currency symbols and short /y /m cycle rates verify post billing', () => {
+  const [usd] = evaluatePost('出 Lowendrack ATT 家宽 $9.99/月\n2027-01-03到期', [{
+    pricing: { price_mode: 'total', amount: 400, currency: 'CNY' },
+    servers: [{ billing: { cycle: 'monthly', renew_price: 9.99, currency: 'USD', expire_date: '2027-01-03', price_source: 'unknown' } }]
+  }]);
+  assert.equal(usd.servers[0].computed.priceSource, 'post');
+  assert.equal(usd.computed.renewDisplay.cycleLabel, '月付');
+  assert.ok(usd.computed.machineResidualCny > 40 && usd.computed.machineResidualCny < 50);
+
+  const [cad] = evaluatePost('出 VMISS CA$5/月 2027-01-21到期', [{
+    pricing: { price_mode: 'total', amount: 100, currency: 'CNY' },
+    servers: [{ billing: { cycle: 'monthly', renew_price: 5, currency: 'CAD', expire_date: '2027-01-21', price_source: 'unknown' } }]
+  }]);
+  assert.equal(cad.servers[0].computed.priceSource, 'post');
+
+  const [yr] = evaluatePost('收 KFCHost 44.9$/Y', [{
+    pricing: { price_mode: 'residual_plus_premium', amount: 100, currency: 'CNY' },
+    servers: [{ billing: { cycle: 'annual', renew_price: 44.9, currency: 'USD', price_source: 'unknown' } }]
+  }], 'buy');
+  assert.equal(yr.servers[0].computed.priceSource, 'post');
+});
+
+test('already-renewed terms exceeding a full cycle do not double-count includes_renewal', () => {
+  const [already] = evaluatePost('已出 75折续费了一年，剩余390天，总价350', [{
+    pricing: { price_mode: 'total', amount: 350, currency: 'CNY' },
+    servers: [{ billing: { cycle: 'annual', renew_price: 49, currency: 'EUR', remaining_days: 390, price_source: 'post', includes_renewal: true } }]
+  }]);
+  assert.equal(already.servers[0].computed.includesRenewal, false);
+  assert.ok(already.computed.machineResidualCny < 400);
+
+  const [unpaid] = evaluatePost('总价400包含续费一年，已过期', [{
+    pricing: { price_mode: 'total', amount: 400, currency: 'CNY' },
+    servers: [{ billing: { cycle: 'annual', renew_price: 357.5, currency: 'CNY', expire_date: '2026-12-12', invoice_status: 'unpaid', price_source: 'post', includes_renewal: true } }]
+  }]);
+  assert.equal(unpaid.servers[0].computed.includesRenewal, true);
+  assert.equal(unpaid.computed.machineResidualCny, 357.5);
+  assert.equal(unpaid.computed.premiumCny, 42.5);
+});
+
+test('mid-title signed verb offers convert matching totals to premiums without touching arithmetic sums', () => {
+  const [bundle] = evaluatePost('周末好热闹，我也+7000 出瓦工一号 4 鸡毕业套装\nmegabox +2200', [{
+    is_bundled: true,
+    pricing: { price_mode: 'total', amount: 7000, currency: 'CNY' },
+    servers: [{ label: 'megabox' }, { label: 'dc6' }]
+  }]);
+  assert.equal(bundle.computed.priceMode, 'residual_plus_premium');
+  assert.equal(bundle.computed.premiumCny, 7000);
+  assert.equal(bundle.computed.askingTotalCny, null);
+
+  const [sum] = evaluatePost('出 VPS 原价+20出，总价158', [{
+    pricing: { price_mode: 'total', amount: 158, currency: 'CNY' },
+    servers: [{ label: 'VPS' }]
+  }]);
+  assert.equal(sum.computed.priceMode, 'total');
+  assert.equal(sum.computed.askingTotalCny, 158);
+});
+
+test('buy premium ranges restore dropped bounds cleanly', () => {
+  const [hiOnly] = evaluatePost('[收机]溢价收伤心的云99HK\n蹲蹲，溢价10~20rmb', [{
+    pricing: { price_mode: 'residual_plus_premium', amount: 20, currency: 'CNY' },
+    servers: [{ label: '伤心的云 99HK' }]
+  }], 'buy');
+  assert.equal(hiOnly.computed.premiumCny, 10);
+  assert.equal(hiOnly.computed.premiumMaxCny, 20);
+
+  const [loOnly] = evaluatePost('收机器，加价 50-80元收', [{
+    pricing: { price_mode: 'residual_plus_premium', amount: 50, currency: 'CNY' },
+    servers: [{ label: 'VPS' }]
+  }], 'buy');
+  assert.equal(loOnly.computed.premiumCny, 50);
+  assert.equal(loOnly.computed.premiumMaxCny, 80);
+});
+
+test('consumption-billed PAYG hosts treat balance as remaining value without affecting prepaid hosts', () => {
+  const [payg] = evaluatePost('[已出]15出海创hytron一折机，1h1G3G，带1.38刀余额，NS邮箱转移\n月消费大约1刀左右', [{
+    account_balance: 1.38, account_balance_currency: 'USD',
+    pricing: { price_mode: 'total', amount: 15, currency: 'CNY' },
+    servers: [{ label: 'Hytron 一折机', billing: { billing_model: 'prepaid', cycle: 'unknown', price_source: 'unknown' } }]
+  }]);
+  assert.equal(payg.computed.isPaygDeal, true);
+  assert.equal(payg.computed.accountBalanceCny, 9.23);
+  assert.equal(payg.computed.premiumCny, 5.77);
+
+  const [prepaid] = evaluatePost('200出 VPS，年付100元，2027-06-13到期，带10元余额', [{
+    account_balance: 10, account_balance_currency: 'CNY',
+    pricing: { price_mode: 'total', amount: 200, currency: 'CNY' },
+    servers: [{ label: 'VPS', billing: { billing_model: 'prepaid', cycle: 'annual', renew_price: 100, currency: 'CNY', expire_date: '2027-06-13', price_source: 'post' } }]
+  }]);
+  assert.equal(prepaid.computed.isPaygDeal, false);
+  assert.ok(prepaid.computed.machineResidualCny > 40);
+});
+
+test('seller_quote preserves stated premium and buy posts label buyer-paid push clearly', () => {
+  const [vmiss] = evaluatePost('【出】溢价140 总价199 vmiss\n实付卖家 | ¥ 175.93\n卖家溢价 | +¥ 140.00\nPush 费 | 5.00 CAD · 买家付', [{
+    push_fee_status: 'buyer_pays', extra_buyer_fee: 5, extra_buyer_fee_currency: 'CAD', extra_buyer_fee_type: 'push_fee',
+    pricing: { price_mode: 'total', amount: 175.93, currency: 'CNY', stated_premium: 140 },
+    servers: [{ label: 'vmiss', billing: { cycle: 'monthly', renew_price: 5, currency: 'CAD', expire_date: '2027-01-21', price_source: 'post' } }]
+  }]);
+  assert.equal(vmiss.computed.priceLabel, '卖家报价');
+  assert.equal(vmiss.computed.askingTotalCny, 175.93);
+  assert.equal(vmiss.computed.statedPremiumCny, 140);
+  assert.match(vmiss.computed.transferDisplay, /不包Push/);
+
+  const [buy] = evaluatePost('[+100收] Bage TINY，push收，push费我出', [{
+    transfer_method: '官方Push', push_fee_status: 'buyer_pays',
+    pricing: { price_mode: 'residual_plus_premium', amount: 100, currency: 'CNY' },
+    servers: [{ label: 'Bage TINY' }]
+  }], 'buy');
+  assert.equal(buy.computed.transferDisplay, '官方Push（买家付Push）');
+});
+
+test('multi-item signed premiums are never totals and single-server deals never badge as bundled', () => {
+  const ds = evaluatePost('周末好热闹，我也+7000 出瓦工一号 4 鸡\nmegabox +2200\n荷兰 +1600\ndc6 +1000', [
+    { is_bundled: true, pricing: { price_mode: 'total', amount: 2200 }, servers: [{ label: 'megabox' }] },
+    { is_bundled: true, pricing: { price_mode: 'total', amount: 1600 }, servers: [{ label: '荷兰' }] },
+    { is_bundled: true, pricing: { price_mode: 'total', amount: 1000 }, servers: [{ label: 'dc6' }] },
+  ]);
+  assert.deepEqual(ds.map(d => [d.computed.priceMode, d.computed.premiumCny, d.computed.isBundled]), [
+    ['residual_plus_premium', 2200, false],
+    ['residual_plus_premium', 1600, false],
+    ['residual_plus_premium', 1000, false],
+  ]);
+});
+
+test('negative delivery evidence takes precedence over a missing or inconsistent model method', () => {
+  for (const text of ['不带 Gmail 原邮，给账密','没有原油，账密交付','无原邮，不可改邮，给账密']) {
+    for (const method of [null,'原邮',text]) assert.equal(api.normalizeTransferMethod(method,text,true),'账密交付');
+  }
+  assert.equal(api.normalizeTransferMethod('原邮','非原邮',true),null);
+  assert.equal(api.normalizeTransferMethod(null,'账密交付',true),'账密交付');
+  assert.equal(api.normalizeTransferMethod('原邮','无原邮，给账密',false),'原邮');
+});
+
+test('billing validates literal slash periods and does not confuse dollar denominations', () => {
+  for (const [symbol,currency] of [['NT$','TWD'],['S$','SGD'],['AU$','AUD'],['US$','USD'],['CA$','CAD'],['€','EUR'],['¥','CNY']]) {
+    for (const [suffix,cycle] of [['/Y','annual'],['/m','monthly']]) {
+      assert.equal(api.normalizeCycle(suffix),cycle);
+      const [d]=evaluatePost('出机器，'+symbol+'17'+suffix,[{servers:[{billing:{renew_price:17,currency,cycle,price_source:'unknown'}}]}]);
+      assert.equal(d.servers[0].computed.priceSource,'post');
+    }
+  }
+});
+
+test('a single sign cannot reprice an unsigned twin or an arithmetic addend', () => {
+  for (const text of ['出两台\n甲 +85\n乙 85出','出两台\n甲 230 +85\n乙 310 +85']) {
+    const ds=evaluatePost(text,[saleAt(85),saleAt(85)]);
+    assert.equal(ds[1].computed.priceMode,'total');
+  }
+  const [d]=evaluatePost('余款 200 +85出',[saleAt(85)]);
+  assert.equal(d.computed.priceMode,'total');
+});
+
+test('an already renewed item cannot cancel another machine’s future renewal', () => {
+  const machine=()=>({billing:{renew_price:60,price_source:'post',cycle:'annual',remaining_days:20,includes_renewal:true}});
+  const ds=evaluatePost('甲已续费\n乙含下一期交付',[{servers:[machine()]},{servers:[machine()]}]);
+  assert.equal(ds[1].servers[0].computed.includesRenewal,true);
+});
+
+test('unstructured stablecoin balances remain visible for verification', () => {
+  const ev=api.evaluateTradeAnalysis({trade_type:'sell',deals:[saleAt(320)]},'2026-12-13',FX,'',{postText:'320 + 余额 15U 出'});
+  assert.match(ev.pitfalls.join(''),/15.*核实/);
+});
+
+test('a separate balance is not silently included in a machine-only price', () => {
+  const [d]=evaluatePost('出售机器\n360+余额12U出',[saleAt(360)]);
+  assert.equal(d.computed.askingTotalCny,null);
+  assert.equal(d.computed.premiumCny,null);
+  assert.equal(d.computed.rawPriceText,'360+余额12U');
+  const [total]=evaluatePost('总价360元，含余额12U',[saleAt(360)]);
+  assert.equal(total.computed.askingTotalCny,360);
+});
+
+test('a buyer outlay containing push is not charged again on top of the seller quote', () => {
+  const [d]=evaluatePost('实付卖家 ¥237\n卖家溢价 +¥75\n买家总支出 ¥260',[{
+    ...saleAt(260),push_fee_status:'buyer_pays',extra_buyer_fee:23,extra_buyer_fee_type:'push_fee',extra_buyer_fee_currency:'CNY'
+  }]);
+  assert.equal(d.computed.askingTotalCny,237);
+  assert.equal(d.computed.statedPremiumCny,75);
+  assert.equal(d.computed.extraFeeCny,23);
+});
+
+test('a bundled balance is not an independent item if the pricing expression joins it to the machine', () => {
+  const machine={...saleAt(70),servers:[{billing:{renew_price:10,currency:'USD',cycle:'monthly',expire_date:'2027-01-01'}}]};
+  const credit={...saleAt(390),title:'账户余额',account_balance:13,account_balance_currency:'USDT',servers:[]};
+  const ds=evaluatePost('出机器 $10/月\n390+余额13U出',[machine,credit]);
+  assert.equal(ds.length,1);
+  assert.equal(ds[0].computed.rawPriceText,'390+余额13U');
+  assert.equal(ds[0].computed.premiumCny,null);
+  assert.equal(evaluatePost('单卖余额\n390+余额13U出',[machine,credit]).length,2);
+});

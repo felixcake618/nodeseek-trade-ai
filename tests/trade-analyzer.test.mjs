@@ -5376,3 +5376,133 @@ test('a quoted U amount overrides a wrong model currency and is never stock', ()
   assert.equal(d.computed.accountBalanceCurrency, 'USDT');
   assert.equal(d.computed.quantity, null);
 });
+
+test('reply truncation and both chat formats preserve valid surrogate pairs', () => {
+  const prefix = '字'.repeat(499);
+  assert.equal(api.truncateText(prefix + '👉x', 500), prefix);
+  assert.equal(api.truncateText(prefix + '👉x', 501), prefix + '👉');
+  for (const images of [[], [{url: 'data:image/png;base64,AAAA'}]]) {
+    const {messages} = api.buildChatPayload({config: {}, userText: '👉\ud800', systemPrompt: '\udc00🙂', images});
+    assert.equal(messages[0].content, '�🙂');
+    assert.equal(images.length ? messages[1].content[0].text : messages[1].content, '👉�');
+  }
+});
+
+test('cash balance must have support in the post, separate from noncash allowances', () => {
+  const deal = {account_balance: 100, account_balance_currency: 'USD', pricing: {price_mode: 'total', amount: 30}};
+  for (const text of ['出100亿账号', '100刀 API Key 额度', '流量额度余额100', '余额100万 tokens', '无余额，100刀调用额度']) {
+    const [d] = evaluatePost(text, [deal]);
+    assert.equal(d.computed.accountBalanceCny, null, text);
+    assert.equal(d.computed.premiumCny, null);
+  }
+  for (const text of ['账上100刀','账户有$100','balance $100','另有5万积分，账户余额100刀']) {
+    assert.equal(evaluatePost(text, [deal])[0].computed.accountBalanceCny, 669.2, text);
+  }
+});
+
+test('recruitment and available stock never inflate unit price or escrow', () => {
+  const item = {quantity: 3, is_unit_price: true, escrow:{mentioned:true}, pricing:{price_mode:'total', amount:80}};
+  for (const [text,type] of [['招3人，80/人','group_buy'], ['80元/个，剩3个','sell'], ['库存3个 80元/个','sell'], ['今日出3个特价号，80一个','sell']]) {
+    const [d] = evaluatePost(text, [item], type);
+    assert.equal(d.computed.quantity, null, text);
+    assert.equal(d.computed.escrow.feeCny, 4);
+  }
+  assert.equal(evaluatePost('库存3个，3个起售，80元/个', [item])[0].computed.escrow.feeCny, 12);
+});
+
+test('token exchange quotes survive missing amounts without swallowing server or fixed prices', () => {
+  for (const [text,amount] of [['bybit 6.7收20',6.7],['6.6出小红卡12.88u',6.6],['6.8收USDT 10-100',6.8],['6.7出点u',null]]) {
+    const [d] = evaluatePost(text, [{pricing:{price_mode:amount ? 'total':'unknown', amount}}], text.includes('收')?'buy':'sell');
+    assert.equal(d.computed.askingTotalCny, null, text);
+    assert.ok(d.computed.rateQuote?.includes(String(amount || 6.7)), text);
+  }
+  for (const text of ['6.7出机器，支持USDT','6.7出1U服务器','总价6.7出小红卡']) {
+    assert.equal(evaluatePost(text,[{pricing:{price_mode:'total',amount:6.7}}])[0].computed.askingTotalCny, 6.7, text);
+  }
+});
+
+test('clear at-cost sales and signed bids are symmetric without overriding explicit asking prices', () => {
+  for (const text of ['原价买的原价出','平价出 VPS','零溢价出']) {
+    assert.equal(evaluatePost(text,[{pricing:{price_mode:'unknown'}}])[0].computed.priceMode,'residual_only',text);
+  }
+  for (const text of ['原价代买','不原价出','原价代充']) {
+    assert.equal(evaluatePost(text,[{pricing:{price_mode:'unknown'}}])[0].computed.priceMode,'unknown',text);
+  }
+  assert.equal(evaluatePost('原价出，明盘250元',[{pricing:{price_mode:'total',amount:250}}])[0].computed.askingTotalCny,250);
+  for (const text of ['［收］＋＋加356收主机','加356收主机']) {
+    const [d] = evaluatePost(text,[{pricing:{price_mode:'total',amount:356}}],'buy');
+    assert.equal(d.computed.premiumCny,356,text);
+  }
+});
+
+test('other balances or model-generated titles cannot turn API allowances into cash', () => {
+  const item = {title:'账户余额100刀', account_balance:100, pricing:{price_mode:'total',amount:50}};
+  for (const text of ['余额5刀，100刀API额度', '100刀 API 额度，余额看截图', '余额100刀调用额度']) {
+    assert.equal(evaluatePost(text,[item])[0].computed.accountBalanceCny,null,text);
+  }
+  const [quota,real] = evaluatePost('A 接口额度100刀；B 余额5刀', [item,{...item,title:'B 余额', account_balance:5}]);
+  assert.equal(quota.computed.accountBalanceCny,null);
+  assert.equal(real.computed.accountBalanceCny,33.46);
+});
+
+test('a later historical aside does not erase an at-cost sale, and at-cost history is ignored', () => {
+  const item = {pricing:{price_mode:'negotiable',raw_price_text:'原价买的原价出'}};
+  assert.equal(evaluatePost('原价买的原价出 之前用过几天',[item])[0].computed.priceMode,'residual_only');
+  assert.equal(evaluatePost('之前原价出，现在再议',[item])[0].computed.priceMode,'negotiable');
+});
+
+test('renewal-only checks separate handling fees, line breaks and independent prices', () => {
+  const run = (text, amount) => evaluatePost(text, [{pricing:{price_mode:'total',amount}}], 'buy')[0].computed;
+  assert.equal(run('一年285 + 150的手续费435元',435).askingTotalCny,435);
+  for (const text of ['收主机 年付10刀\n收主机 年付10刀','月付10元 收一台','续费 10 收机器','年付10\n总价\n10']) {
+    assert.equal(run(text,10).askingTotalCny,null,text);
+  }
+  for (const text of ['年付10刀\n10 元 收一台','月付10元，预算10元','年付10刀\n110收，10收另一台']) {
+    assert.equal(run(text,10).askingTotalCny,10,text);
+  }
+});
+
+test('per-year bids retain the unit on their own tier without a lump sum', () => {
+  const text = '收云账号\n不足一年300收，二至三年按200/年收，三年以上按180元/年收';
+  const bids = [300,200,180].map((amount,i) => ({pricing:{price_mode:'total',amount,price_evidence:text.split('，')[i]}}));
+  const [flat,...annual] = evaluatePost(text,bids,'buy');
+  assert.equal(flat.computed.askingTotalCny,300);
+  annual.forEach(({computed:c},i)=>{
+    assert.equal(c.askingTotalCny,null);
+    assert.equal(c.priceMode,'negotiable');
+    assert.match(c.rawPriceText,new RegExp([200,180][i]+'元?/年收'));
+  });
+  const [a,b] = evaluatePost('A预算200，B按200/年收',['A预算200','B按200/年收'].map(price_evidence =>
+    ({pricing:{price_mode:'total',amount:200,price_evidence}})),'buy');
+  assert.equal(a.computed.askingTotalCny,200);
+  assert.equal(b.computed.rawPriceText,'按200/年收');
+});
+
+test('positive cash evidence includes a currency or a balance label on the preceding line', () => {
+  const run=(text,currency='CNY')=>evaluatePost(text,[{account_balance:125,account_balance_currency:currency,pricing:{price_mode:'total',amount:80}}])[0].computed.accountBalance;
+  for (const line of ['含125元','内含125元','附带125元','余额：\n125','余额\n125元','卡内125元']) assert.equal(run(line),125,line);
+  assert.equal(run('含125里拉','TRY'),125);
+  for(const line of ['含125元剩余价值','含125元额度','含125元买流量','含125元充值','含125元续费','含125元月租','含125元保号','不含125元','余额\n\n125','含125','含125港币']) {
+    assert.equal(run(line),null,line);
+  }
+});
+
+test('item descriptions authorize matching cash only within the correct product', () => {
+  const make=(title,amount,account_balance)=>({title, account_balance,account_balance_currency:'HKD',pricing:{price_mode:'total',amount,price_evidence:title+'（'+amount+'元）'}});
+  const text='蓝卡（140元）内含100港币余额，充值50港币延长半年。白卡（60元）自带50港币余额';
+  const accounts=(x,y)=>evaluatePost(text,[make('蓝卡',140,x),make('白卡',60,y)]).map(d=>d.computed.accountBalance);
+  assert.deepEqual(accounts(100,50),[100,50]);
+  assert.deepEqual(accounts(50,50),[null,50]);
+  assert.deepEqual(accounts(100,100),[100,null]);
+});
+
+test('a rejected renewal-only budget cannot survive as a misleading requirement', () => {
+  const d = {requirements:['年付','预算 10 刀','预算可谈'],pricing:{price_mode:'total',amount:10,currency:'USD'}};
+  const [r] = evaluatePost('收主机 年付10刀\n收主机 年付10刀',[d],'buy');
+  assert.equal(r.computed.askingTotalCny,null);
+  assert.deepEqual(r.requirements,['年付','续费 10 刀','预算可谈']);
+  const [approx] = evaluatePost('年付10刀', [{...d,requirements:['预算约10刀/年']}], 'buy');
+  assert.deepEqual(approx.requirements, ['续费约10刀/年']);
+  const [real] = evaluatePost('收主机 年付10刀\n预算10刀',[d],'buy');
+  assert.ok(real.requirements.includes('预算 10 刀'));
+});

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Nodeseek交易助手
 // @namespace    https://github.com/nodeseek-trade-ai
-// @version      0.10.0
+// @version      0.10.1
 // @description  按需分析 NodeSeek 交易帖正文、截图、楼主回复和测评报告，在帖内展示报价、续费、剩余价值、溢折价及过户条件。需自备 AI API Key。
 // @homepageURL  https://github.com/felixcake618/nodeseek-trade-ai
 // @supportURL   https://github.com/felixcake618/nodeseek-trade-ai/issues
@@ -525,7 +525,7 @@
     if (text.length <= 6500) return text;
     const sections = text.split(/(?=^[^\n]{1,16}体检报告[：:])/m);
     const isIp = section => /^IP质量体检报告/.test(section);
-    return [...sections.filter(isIp), ...sections.filter(s => !isIp(s))].join('\n').slice(0, 6500);
+    return truncateText([...sections.filter(isIp), ...sections.filter(s => !isIp(s))].join('\n'), 6500);
   }
 
   /**
@@ -542,7 +542,7 @@
       .replace(/&nbsp;/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
-    return stripped.slice(0, 4500);
+    return truncateText(stripped, 4500);
   }
 
   /**
@@ -570,7 +570,7 @@
         if (/^bash <\(curl|^https:\/\/github\.com\/|^今日.*检测量|^感谢使用/.test(l)) return false;
         return true;
       });
-    return lines.join('\n').slice(0, 3800);
+    return truncateText(lines.join('\n'), 3800);
   }
 
   /**
@@ -783,6 +783,17 @@
     return url.includes('deepseek.com') || m.startsWith('deepseek');
   }
 
+  // Keep the UTF-16 limit without cutting an astral character in half.
+  function truncateText(text, limit) {
+    if (text.length <= limit) return text;
+    return text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '');
+  }
+
+  function wellFormedText(value) {
+    const text = String(value ?? '');
+    return text.toWellFormed ? text.toWellFormed() : text.replace(/[\uD800-\uDFFF]/gu, '\uFFFD');
+  }
+
   function buildChatPayload({
     config,
     systemPrompt,
@@ -791,6 +802,8 @@
     omitThinking = false,
     omitResponseFormat = false,
   }) {
+    systemPrompt = wellFormedText(systemPrompt);
+    userText = wellFormedText(userText);
     const contentParts = [{ type: 'text', text: userText }];
     for (const img of images) {
       if (!img || !img.url) continue;
@@ -1045,7 +1058,7 @@
       .replace(/\s+/g, ' ')
       .trim();
     if (!stripped || /^(?:b?d+|顶+|帮顶|绑定|路过|支持)[!！.~～]*$/i.test(stripped)) return '';
-    return stripped.length <= maxLen ? stripped : `${stripped.slice(0, maxLen)}…`;
+    return stripped.length <= maxLen ? stripped : `${truncateText(stripped, maxLen)}…`;
   }
 
   function cleanShortNote(raw, maxLen = 14) {
@@ -1059,7 +1072,7 @@
     if (!stripped || /^(?:未知|不明|质量未知|风险未知|部分解锁|流媒体部分解锁|风险评级不一|无|暂无|无证据|正常|ip正常|单ipv4|ipv4\s*1个?|1\s*ipv4|机房ip|机房类型)$/i.test(stripped)) {
       return null;
     }
-    return stripped.length <= maxLen ? stripped : stripped.slice(0, maxLen) + '…';
+    return stripped.length <= maxLen ? stripped : truncateText(stripped, maxLen) + '…';
   }
 
   function extractLegacyPlatforms(text) {
@@ -1809,18 +1822,18 @@
   function isRenewalOnly(pricing, text, haveImage) {
     if (pricing?.price_mode !== 'total' || !(pricing.amount > 0)) return false;
     const amounts = new Set();
-    for (const m of text.matchAll(/(?:年付|月付|季付|半年付|续费|年费|月费)[^\S\r\n]*[:：]?[^\S\r\n]*[¥￥$€]?[^\S\r\n]*(\d+(?:\.\d+)?)(?:(?:\s*(?:[-~～至/／、,]|或|或者)\s*[¥￥$€]?\s*(\d+(?:\.\d+)?))*)?/g)) {
+    for (const m of text.matchAll(/(?:年付|月付|季付|半年付|(?<![手免无不])续费|年费|月费|季费)[^\S\r\n]*[:：]?[^\S\r\n]*[¥￥$€]?[^\S\r\n]*(\d+(?:\.\d+)?)(?:(?:[ \t]*(?:[-~～至/／、,]|或|或者)[ \t]*[¥￥$€]?[ \t]*(\d+(?:\.\d+)?))*)?/g)) {
       for (const n of m[0].matchAll(/\d+(?:\.\d+)?/g)) amounts.add(Number(n[0]));
     }
-    for (const m of text.matchAll(/(\d+(?:\.\d+)?)\s*(?:元|刀|美元|欧元?|港币|港元|英镑|加元|澳元|o|u|r|usd|cad|hkd|gbp|aud|sgd|jpy|cny|HK\$|CA\$|US\$|\$)?\s*\/\s*(?:年|月|季|yr?\b|mo?\b)/gi)) {
+    for (const m of text.matchAll(/(\d+(?:\.\d+)?)[ \t]*(?:元|刀|美元|欧元?|港币|港元|英镑|加元|澳元|o|u|r|usd|cad|hkd|gbp|aud|sgd|jpy|cny|HK\$|CA\$|US\$|\$)?[ \t]*\/[ \t]*(?:年|月|季|yr?\b|mo?\b)/gi)) {
       amounts.add(Number(m[1]));
     }
-    for (const m of text.matchAll(/(?:HK\$|CA\$|US\$|[¥￥$€£])\s*(\d+(?:\.\d+)?)\s*\/\s*(?:年|月|季|yr?\b|mo?\b)/gi)) {
+    for (const m of text.matchAll(/(?:HK\$|CA\$|US\$|[¥￥$€£])[ \t]*(\d+(?:\.\d+)?)[ \t]*\/[ \t]*(?:年|月|季|yr?\b|mo?\b)/gi)) {
       amounts.add(Number(m[1]));
     }
     if (!amounts.has(Number(pricing.amount))) return false;
     const evidence = haveImage && pricing.price_source === 'image' ? pricing.price_evidence || '' : '';
-    const quotes = [...(text + '\n' + evidence).matchAll(/(?:总价|成交价|一口价|卖价|售价|价格|打包(?:总?价)?|转让价|实付卖家|预算|出价|收价|明盘|已出|已收)\s*[|:：=]?\s*[¥￥$€]?\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:元|块|r|刀|cad|usd|cny)?\s*(?:(?:打包|push|改[邮油]|原[邮油])\s*)?(?:已出|已收|出|收|转让|合售|一起(?:出|收)|包push|包中介)/gi)];
+    const quotes = [...(text + '\n' + evidence).matchAll(/(?:总价|成交价|一口价|卖价|售价|价格|打包(?:总?价)?|转让价|实付卖家|预算|出价|收价|明盘|已出|已收)[ \t]*[|:：=]?[ \t]*[¥￥$€]?[ \t]*(\d+(?:\.\d+)?)|(?<![\d.]|(?:[年月季]付|(?<!手)续费|[年月季]费)[ \t]*[:：]?[ \t]*[¥￥$€]?[ \t]*)(\d+(?:\.\d+)?)[ \t]*(?:元|块|r|刀|cad|usd|cny)?[ \t]*(?:(?:打包|push|改[邮油]|原[邮油])[ \t]*)?(?:已出|已收|出|收|转让|合售|一起(?:出|收)|包push|包中介)/gi)];
     return !quotes.some(m => Number(m[1] || m[2]) === Number(pricing.amount));
   }
 
@@ -1840,6 +1853,15 @@
       if (terms) return { ...d, pricing: { price_mode: 'negotiable', raw_price_text: terms } };
     }
     const unitBid = single && text.match(/\d+(?:\.\d+)?\s*(?:元|r)?\s*\/年\s*[*×x]\s*剩余年限/i);
+    // A per-year bid is a rate, not the entire budget or a renewal invoice.
+    if (!unitBid && p.price_mode === 'total' && !p.explicit_total && !p.amount_max) {
+      const shared = deals.some(x => x !== d && Number(x.pricing?.amount) === Number(p.amount));
+      const own = [p.price_evidence, p.raw_price_text].filter(v => v && text.includes(v)).join('\n');
+      const scope = shared ? own : text;
+      const rate = [...scope.matchAll(/(?<![\d.])(?:按[ \t]*)?(\d+(?:\.\d+)?)[ \t]*(?:元|r)?[ \t]*[\/／][ \t]*年[ \t]*收(?!费|入)/gi)]
+        .find(m => Number(m[1]) === Number(p.amount));
+      if (rate) return { ...d, pricing: { price_mode: 'negotiable', raw_price_text: rate[0] } };
+    }
     if (unitBid) {
       const servers = (d.servers || []).map(s => Number(s.billing?.renew_price) === parseFloat(unitBid[0])
         ? { ...s, billing: { ...s.billing, renew_price: null } } : s);
@@ -1909,7 +1931,8 @@
   }
 
   function signedOffer(title, direction) {
-    const line = title.replace(/^(?:【(?:已出|已收|收|出)】|\[(?:收|出)\])\s*/, '');
+    const line = title.replace(/^(?:【(?:已出|已收|收|出)】|[\[［][收出][\]］])\s*/, '')
+      .replace(/^[+＋➕]{0,2}加(?=\s*\d+(?:\.\d+)?\s*(?:元|r)?收(?!费|入|到|回))/i, '+');
     const m = line.match(/^(收|出)?\s*[+＋➕]{1,2}\s*[¥￥]?\s*(\d+(?:\.\d+)?)\s*(?:元|r)?(?=[收出]|包|[】\]]|\s|$)/i);
     if (m && (!m[1] || m[1] === direction)) {
       const suffix = line.slice(m[0].length).trimStart();
@@ -2423,6 +2446,14 @@
           direction === 'buy' &&
           /(?:^|[，,。】\]\s])(?:原价|平价|零溢价|剩余(?:价值)?|残值)\s*收/.test(postText) &&
           !/[+＋➕]\s*\d|溢价\s*\d|\d\s*折\s*收/.test(postText);
+        // The same rate can also be echoed as a standalone budget in the buyer's notes.
+        if (direction === 'buy' && Array.isArray(d.requirements)) {
+          const requirements = d.requirements.map(term => {
+            const m = typeof term === 'string' && term.match(/^预算\s*[:：]?\s*约?\s*[¥￥$€]?(\d+(?:\.\d+)?)\s*(?:元|刀|美元|欧元?|港币|r|usd|cny|eur|hkd)?(?:\s*[\/／]\s*[年月季])?$/i);
+            return m && Number(m[1]) === Number(d.pricing.amount) ? term.replace(/^预算/, '续费') : term;
+          });
+          d = { ...d, requirements };
+        }
         d = { ...d, pricing: { price_mode: buyResidual ? 'residual_only' : 'unknown' } };
       }
       if (deals.length === 1 && direction === 'sell') return reconcileSale(d, postText);
@@ -2703,8 +2734,10 @@
       d.pricing = { price_mode: 'total', amount, currency: 'CNY' };
     }
     const hasSignedOffer = /(?:^|[\s，,。】\]余值])(?<!(?:UTC|GMT)\s)[+＋➕][ \t]?[¥￥]?[1-9]\d*(?:\.\d+)?(?=\s*(?:元|r(?![a-z])|出|收|[，,。！!）】\n]|$))/im.test(current);
+    const parSaleText = currentOfferText(text.replace(/\s+(?=之前|原先|当时)/g, '\n'));
     if (['unknown', 'negotiable'].includes(d.pricing.price_mode || 'unknown') &&
-        /(?:^|[，,。】\]\s])(?:剩余(?:价值)?|残值)\s*(?:(?:不?包\s*(?:push|过户|中介)|push|改[邮油]|原[邮油])\s*){0,2}出/i.test(current) &&
+        (/(?:^|[，,。】\]\s])(?:剩余(?:价值)?|残值)\s*(?:(?:不?包\s*(?:push|过户|中介)|push|改[邮油]|原[邮油])\s*){0,2}出/i.test(current) ||
+         /(?:^|[，,。】\]\s的])(?:原价|平价|零溢价)\s*出(?!租)/.test(parSaleText)) &&
         !hasSignedOffer &&
         !/溢价\s*\d|\d\s*折\s*出|降价|改价|现价|总价|一口价|明盘\s*\d/.test(current)) {
       d.pricing = { price_mode: 'residual_only' };
@@ -3039,8 +3072,17 @@
   function currencyRateQuote(pricing, text, single, tokenBalance) {
     if (!text || pricing.price_source === 'image' || pricing.explicit_total || pricing.amount_max != null) return null;
     const amount = toFiniteNumber(pricing.amount);
-    if (!(amount > 0) || !['total', 'quote', 'seller_quote'].includes(pricing.price_mode)) return null;
-    const rate = /(?<![\d.])(\d+(?:\.\d+)?)\s*(?:元|RMB|CNY|r)?\s*(?:[\/／]\s*(?:美元|刀|USD[TC]?|U)(?![a-z])|收\s*\d+(?:\.\d+)?\s*(?:USDT|USDC|U)\b(?!\s*(?:年|季|月|\/|款)))/gi;
+    const fixed = ['total', 'quote', 'seller_quote'].includes(pricing.price_mode);
+    if (single && (fixed || !amount) && !/总价|一口价|合计|实付/.test(text)) {
+      // Bind the rate to the exchanged asset, not a payment option elsewhere in the post.
+      const offer = text.match(/(?<![\d.+＋])(?:bybit\s*)?(\d+(?:\.\d+)?)\s*[收出]\s*(?:小红卡\s*[\d.]+u|(?:点|些)?(?:USDT|USDC|U)\b(?:\s*\d+(?:[-~～]\d+)?)?|\d+(?:\.\d+)?\s*U(?:SD[TC])?\b|\d+(?:\.\d+)?)/i);
+      if (offer && /bybit|u/i.test(offer[0]) && Number(offer[1]) >= 6 && Number(offer[1]) <= 7.8 &&
+          (!amount || amount === Number(offer[1])) && !/^\s*(?:年|季|月|\/|款|服务器|主机|机柜)/.test(text.slice(offer.index + offer[0].length))) {
+        return '汇率 ' + offer[0];
+      }
+    }
+    if (!(amount > 0) || !fixed) return null;
+    const rate = /(?<![\d.])(\d+(?:\.\d+)?)\s*(?:元|RMB|CNY|r)?\s*(?:[\/／]\s*(?:美元|刀|USD[TC]?|U)(?![a-z])|收\s*\d+(?:\.\d+)?\s*(?:USDT|USDC|U)\b(?!\s*(?:年|季|月|\/|款|服务器|主机|机柜)))/gi;
     for (const m of text.matchAll(rate)) {
       if (Number(m[1]) === amount) return m[0];
     }
@@ -3056,6 +3098,38 @@
     const ratio = text.match(/(?<![\d.])1\s*[:：]\s*(\d+(?:\.\d+)?)(?![\d.])/);
     if (ratio && (/汇率|比例|比率|兑换/.test(text) || /^\s*[出收]/.test(text.slice(ratio.index + ratio[0].length))) && (Number(ratio[1]) === amount || /各种额度|任意面额|自定义金额/.test(text))) return ratio[0];
     return null;
+  }
+
+  // Locate a product by its own quoted text before trusting a balance elsewhere in its description.
+  function balanceEvidence(deal, deals, text) {
+    if (deals.length === 1) return text;
+    const starts = deals.map(d => {
+      const anchor = [d.pricing?.price_evidence, d.title].find(v => v && text.includes(v) && text.indexOf(v) === text.lastIndexOf(v));
+      return anchor ? text.indexOf(anchor) : -1;
+    });
+    const start = starts[deals.indexOf(deal)];
+    if (start < 0 || starts.filter(x => x === start).length !== 1) return '';
+    return text.slice(start, Math.min(text.length, ...starts.filter(x => x > start)));
+  }
+
+  function hasCashBalance(text, amount, currency) {
+    const label = /(?<!无|没|没有|不含)(?:余额|账上|账[号户]里?(?:还有|有|剩)|\bbalance\b)/i;
+    const joined = text.replace(/余额[，,]\s*(?=一共|共|合计)/g, '余额')
+      .replace(/(余额|balance)[ \t]*[:：]?[ \t]*\r?\n(?=[ \t]*[¥￥$€£\d])/gi, '$1 ');
+    return joined.split(/[，,。；;\n]/).some(part => {
+      if (/(?:api\s*(?:key)?|调用|流量)\s*额度|(?:积分|点数|tokens?|credits?)\s*余额/i.test(part)) return false;
+      for (const m of part.matchAll(/(?<![\d.])(\d+(?:\.\d+)?)(?![\d.]|\s*[亿万])\s*(里拉|港币|港元|美元|美金|人民币|欧元?|英镑|日元|刀|元|块|(?:TRY|HKD|USD|EUR|GBP|JPY|CNY|RMB)\b)?/gi)) {
+        if (Number(m[1]) !== amount) continue;
+        const before = part.slice(0, m.index);
+        const after = part.slice(m.index + m[0].length).trimStart();
+        if (/(?:充值|保号|月租|续费|残值|剩余价值|额度)\s*[:：]?\s*$/.test(before) ||
+            /^(?:剩余价值|残值|额度|充值|保号|月租|续费|买|流量|赠金|体验金|积分|点数|tokens?|credits?)/i.test(after)) continue;
+        if (label.test(part)) return true;
+        const unit = {里拉:'TRY',港元:'HKD',美金:'USD'}[m[2]] || normalizeCurrency(m[2]);
+        if (m[2] && unit === currency && /(?<![不没无]|不包)(?:含|自带|附带|卡内)\s*[:：]?\s*$/.test(before)) return true;
+      }
+      return false;
+    });
   }
 
   function evaluateDeal(
@@ -3168,7 +3242,9 @@
       const scope = isSingleDealPost ? postText + '\n' + dealLabelText : dealLabelText;
       const points = scope.matchAll(/(?<![\d.])(\d+(?:\.\d+)?)\s*(?:点数|积分|credits?\b|tokens?\b|CU\b)/gi);
       const nonCash = [...points].some(m => Number(m[1]) === accountBalance || Number(m[1]) === Math.floor(accountBalance));
-      if (labelIsPromoOnly || postMentionsAmountAsPromo || nonCash) accountBalance = null;
+      // Require affirmative, deal-local cash evidence. A model-supplied currency alone is insufficient.
+      const cash = hasCashBalance(timingCtx?.balanceText ?? postText, accountBalance, accountBalanceCurrency);
+      if ((postText && !cash) || labelIsPromoOnly || postMentionsAmountAsPromo || nonCash) accountBalance = null;
     }
     let accountBalanceCny = accountBalance !== null && accountBalance > 0
       ? convertToCny(accountBalance, accountBalanceCurrency, fxToCny)
@@ -3281,7 +3357,7 @@
 
     const ownEvidence = [deal?.title, deal?.pricing?.price_evidence, deal?.pricing?.raw_price_text].filter(Boolean).join('\n');
     const rateQuote = currencyRateQuote(deal?.pricing || {}, hasDuplicateDealAmount ? ownEvidence : postText,
-      isSingleDealPost, accountBalanceCurrency === 'USDT' ? accountBalance : null);
+      isSingleDealPost, accountBalanceCurrency === 'USDT' ? toFiniteNumber(deal?.account_balance) : null);
     const prorate = !rateQuote && !['rent', 'group_buy'].includes(dealTradeType);
     const fullMachineResidualCny = prorate && !deal.pricing?.use_stated_residual && !isMultiAlternatives && !isPartialResidual && serverResidualSum !== null ? serverResidualSum : null;
     const partialMachineResidualCny = prorate && isPartialResidual ? serverResidualSum : null;
@@ -3293,18 +3369,6 @@
       const balanceConvertedToExpiry = /(?:余额|还有|账上)[^。\n]{0,28}(?:算是?|折算|够续|可用到|能用到|续到)\s*\d{4}[-/.年]\d{1,2}/i.test(postText);
       if (isSingleDealPost && balanceConvertedToExpiry) {
         foldedAccountBalance = accountBalance;
-        accountBalance = null;
-        accountBalanceCny = 0;
-      }
-    }
-
-    // Guard against model echoing stated_residual_cny (or post's stated residual text) into account_balance when the post never mentions any balance/credit (#1118551)
-    if (isSingleDealPost && accountBalanceCny > 0 && postText &&
-        !/(?:余额|账上|账户有|带余额|含余额|credit|balance)/i.test(postText)) {
-      const balEsc = accountBalance !== null ? String(accountBalance).replace('.', '\\.') : '';
-      const matchesStatedRes = rawStatedRes !== null && rawStatedRes > 0 && Math.abs(accountBalanceCny - rawStatedRes) <= 0.05;
-      const matchesPostResText = Boolean(balEsc && new RegExp(`(?:剩余价值|残值)\\s*(?:[:：]|约|大概|大约)?\\s*[¥￥]?\\s*${balEsc}(?![\\d.])`, 'i').test(postText));
-      if (matchesStatedRes || matchesPostResText) {
         accountBalance = null;
         accountBalanceCny = 0;
       }
@@ -3559,9 +3623,21 @@
     const uncertainCount = /(?:[一二两三四五六七八九][二三四五六七八九]|几十|十几|几百|[一二两三四五六七八九]十几)\s*[个套台张只份单人]/.test(countScope);
     const serviceLimit = /(?:限(?:接|量)?|接|名额)\s*[\d一二两三四五六七八九十]+\s*(?:人|单|名|位)/.test(countScope);
     if ((variableCount && isSingleDealPost) || uncertainCount || serviceLimit ||
-        (rateQuote && quantity === accountBalance)) quantity = null;
+        rateQuote) quantity = null;
     const preserveModelDupUnit = !isSingleDealPost && hasDuplicateDealAmount && isUnitPrice && postHasAnyUnitForAmt && !pricing?.price_evidence;
     if (!quantity && !hasUnitBound && !preserveModelDupUnit) isUnitPrice = false;
+    // Available slots and remaining inventory are not the buyer's order size.
+    if (quantity && !isBuyDeal && isUnitPrice) {
+      const clauses = unitScopeText.split(/[，,。；;\n]/);
+      const stock = /(还?剩余?|还有|库存|余|招|缺|来|出)\s*([\d一二两三四五六七八九十]+)\s*(个(?!月)|套|台|张|份|人|位)/;
+      const available = clauses.some(part => {
+        const m = part.match(stock);
+        return m && (m[1] !== '出' || m[3] === '个') && parseSmallCount(m[2]) === quantity &&
+          (isSingleDealPost || part.slice(m.index + m[0].length).split(/[^\d.]+/).some(n => n && Number(n) === priceAmount));
+      });
+      if (available && !/打包|一起出|起售|合售/.test(countScope)) quantity = null;
+    }
+    if (dealTradeType === 'group_buy') quantity = null;
     // Arithmetic conservation & "剩余价值+Push出" inclusion invariants:
     // Priority: explicit buyer-pays declarations override arithmetic coincidences unless an explicit same-sentence equation folds the fee into the total.
     let includedFeeCny = priceMode === 'total' && priceAmountMaxCny === null && fee > 0 && fee < priceAmountCny ? fee : null;
@@ -4204,7 +4280,8 @@
     const deals = rawDeals.map((d) => {
       const amt = toFiniteNumber(d?.pricing?.amount);
       const dupAmt = amt !== null && amt > 0 && rawDeals.filter((x) => toFiniteNumber(x?.pricing?.amount) === amt).length > 1;
-      return evaluateDeal(d, refDateStr, fxToCny, broadcastEscrow, tradeStatus, topTransferMethod, broadcastPushFee, tradeType, postText, isSingleDealPost, allSameDirection, dupAmt, timingCtx);
+      return evaluateDeal(d, refDateStr, fxToCny, broadcastEscrow, tradeStatus, topTransferMethod, broadcastPushFee, tradeType, postText, isSingleDealPost, allSameDirection, dupAmt,
+        d.account_balance > 0 ? { ...timingCtx, balanceText: balanceEvidence(d, rawDeals, postText) } : timingCtx);
     });
     // Anti-pollution guard: if the post explicitly names exactly one known vendor (e.g. RakSmart) and never mentions
     // a different known vendor (e.g. RackNerd) that leaked into server.provider/label, restore the post's vendor.
@@ -4825,6 +4902,7 @@
       cleanSearchQuery,
       resolveChatCompletionsUrl,
       isDeepSeekEndpoint,
+      truncateText,
       buildChatPayload,
       buildAssistantToolCallMessage,
       isTradeRuleNoticeTitle,
@@ -5173,7 +5251,7 @@
       const items = Array.isArray(json?.results) ? json.results.slice(0, 6) : [];
       const topTitle = items[0]?.title ? String(items[0].title).slice(0, 60) : '';
       const text = items.length
-        ? items.map((x) => `${x.title || ''} | ${x.url || ''}\n${String(x.snippet || '').slice(0, 280)}`).join('\n---\n')
+        ? items.map((x) => `${x.title || ''} | ${x.url || ''}\n${truncateText(String(x.snippet || ''), 280)}`).join('\n---\n')
         : '未搜到相关结果，请直接基于已有信息输出 JSON，缺失字段填 null';
       // Only cache positive hits; never cache empty results so upstream search recovery works immediately
       if (items.length > 0) {
@@ -5259,7 +5337,7 @@
     for (const el of alertEls) {
       const txt = (el.textContent || '').replace(/×/g, '').replace(/\s+/g, ' ').trim();
       if (/lv\d|中介|温馨提醒|风险/i.test(txt)) {
-        siteNotice = txt.slice(0, 200);
+        siteNotice = truncateText(txt, 200);
         break;
       }
     }
@@ -5346,7 +5424,7 @@
           beforeMainEdit,
           replyToFloor,
           replyTo,
-          text: text.slice(0, 500),
+          text: truncateText(text, 500),
         });
       });
     }
@@ -5362,7 +5440,7 @@
       postTime,
       postEditTime,
       siteNotice,
-      bodyText: bodyText.slice(0, 12000),
+      bodyText: truncateText(bodyText, 12000),
       // Formatting changes alone must not invalidate the user's existing cache.
       cacheBody: opArticle ? cleanArticleText(opArticle, false, false).slice(0, 1500) : '',
       reportUrls,
@@ -5741,7 +5819,7 @@
               searchDetails.push(`"${q}" → ${countStr}${sres.topTitle ? ` (${sres.topTitle})` : ''}`);
             }
             if (sres.unsupported) allowTools = false;
-            return { role: 'tool', tool_call_id: tc.id, content: sres.text };
+            return { role: 'tool', tool_call_id: tc.id, content: wellFormedText(sres.text) };
           })
         );
         if (!anyPositiveHit) allowTools = false;
@@ -6579,7 +6657,7 @@
             postTime: post.postTime,
             postEditTime: post.postEditTime,
             bodyText: imgRes.imageIndices?.length && post.opArticle
-              ? cleanArticleText(post.opArticle, false, true, imgRes.imageIndices).slice(0, 12000)
+              ? truncateText(cleanArticleText(post.opArticle, false, true, imgRes.imageIndices), 12000)
               : post.bodyText,
             imageCount: imgRes.images.length,
             opReplies: config.includeOpReplies ? post.opReplies : [],

@@ -5841,3 +5841,73 @@ test('only an uploaded image and matching cash claim can corroborate a converted
     assert.equal(run(text).accountBalance, null, text);
   }
 });
+
+test('RMB distinguishes a sale at renewal price from a metered rate', () => {
+  const run = text => evaluatePost(text, [{pricing:{price_mode:'total', amount:79}}])[0].computed;
+  assert.equal(run('79RMB出，年付79元').askingTotalCny,79);
+  assert.equal(run('年付79RMB').askingTotalCny,null);
+  assert.equal(run('79rmb/10GB').rateQuote,'79rmb/10GB');
+  assert.equal(run('79RMB/G').askingTotalCny,null);
+  assert.equal(run('流量79RMB/G，另一个套餐79RMB出').askingTotalCny,79);
+});
+
+test('vendor prices and periodic rates do not replace an explicit premium', () => {
+  const run = text => evaluatePost('溢价185出\n'+text, [{pricing:{price_mode:'residual_plus_premium',amount:185}}])[0].computed;
+  for (const text of ['官网现价 230 一个月','官方现价230元','官网 现价230元','市场现价230','现价230 元/月','改价到230 每年','现价230 一季度']) {
+    assert.equal(run(text).premiumCny,185,text);
+  }
+  assert.equal(run('官网现价230元，现价190元出').askingTotalCny,190);
+  assert.equal(run('现价190元出，月付50').askingTotalCny,190);
+});
+
+test('a single summary row for bundled machines is not a pure cash account', () => {
+  const d = {account_balance:20,account_balance_currency:'CNY',pricing:{price_mode:'total',amount:120}};
+  for (const servers of [[{label:'组合套餐'}],[{label:'甲'},{label:'乙'}]]) {
+    const c = evaluatePost('打包120出，账号余额20元',[{...d,is_bundled:true,servers}])[0].computed;
+    assert.equal(c.accountBalanceCny,20);
+    assert.equal(c.premiumPending,true);
+    assert.equal(c.premiumCny,null);
+    assert.equal(c.askingTotalCny,120);
+  }
+  for (const fields of [{servers:[{label:'空号'}]}, {servers:[],is_bundled:true}]) {
+    assert.equal(evaluatePost('账号余额20元，120出',[{...d,...fields}])[0].computed.premiumCny,100);
+  }
+});
+
+test('available units and cumulative sales are not purchase quantities', () => {
+  const d = {quantity:4, is_unit_price:true, pricing:{price_mode:'total',amount:100},escrow:{mentioned:true}};
+  for (const text of ['100一台，有4台','四台已全出，100元/台','100元/台，4台已售完']) {
+    const c = evaluatePost(text,[d])[0].computed;
+    assert.equal(c.quantity,null,text);
+    assert.equal(c.escrow.feeCny,5,text);
+  }
+  assert.equal(evaluatePost('有4台，只打包出，100元/台',[d])[0].computed.quantity,4);
+  assert.equal(evaluatePost('收4台，100元/台',[d],'buy')[0].computed.quantity,4);
+});
+
+test('split transfer fees require a verified full-fee breakdown before deducting them', () => {
+  const run = (text,total=170) => evaluatePost(text,[{push_fee_status:'split',transfer_method:'官方Push',
+    extra_buyer_fee_type:'push_fee',extra_buyer_fee:5,extra_buyer_fee_currency:'CNY',
+    pricing:{price_mode:'total',amount:total,stated_residual_cny:110,stated_premium:50},
+    servers:[{billing:{renew_price:110,currency:'CNY',cycle:'monthly',remaining_days:30,cycle_days:30}}]}])[0].computed;
+  const c=run('残值110+溢价50+Push费10一人一半，总价170元出');
+  assert.equal(c.includedFeeCny,10);
+  assert.equal(c.machinePriceCny,160);
+  assert.equal(c.extraFeeCny,null);
+  assert.match(c.transferDisplay,/平摊/);
+  for (const text of ['总价170，Push费10另付，一人一半','总价170，Push费平摊','残值110+溢价50+Push费10刀平摊，总价170']) {
+    assert.equal(run(text).includedFeeCny,null,text);
+  }
+  assert.equal(run('残值110+溢价50+Push费10平摊，总价180出',180).includedFeeCny,null);
+});
+
+test('negated email changes retain independent delivery options', () => {
+  for (const text of ['邮箱改不了，主邮箱出不了','不可改邮','不支持改油','无法修改邮箱']) {
+    assert.equal(api.normalizeTransferMethod('改邮',text,true),null,text);
+  }
+  assert.equal(api.normalizeTransferMethod('改邮或官方Push','不能改邮，可Push',true),'官方Push');
+  assert.equal(api.normalizeTransferMethod('改邮','邮箱不可改，给账密',true),'账密交付');
+  assert.equal(api.normalizeTransferMethod('改邮','不支持改邮，账密交付',true),'账密交付');
+  assert.equal(api.normalizeTransferMethod('改邮','其他机器不能改邮',false),'改邮');
+  assert.equal(api.normalizeTransferMethod('改邮','可改邮',true),'改邮');
+});

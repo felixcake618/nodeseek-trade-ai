@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Nodeseek交易助手
 // @namespace    https://github.com/nodeseek-trade-ai
-// @version      0.11.1
+// @version      0.11.2
 // @description  按需分析 NodeSeek 交易帖正文、截图、楼主回复和测评报告，在帖内展示报价、续费、剩余价值、溢折价及过户条件。需自备 AI API Key。
 // @homepageURL  https://github.com/felixcake618/nodeseek-trade-ai
 // @supportURL   https://github.com/felixcake618/nodeseek-trade-ai/issues
@@ -1779,6 +1779,13 @@
     let m = cleanOptionalStr(rawMethod);
     const noOriginal = /(?:无|非|没有?|不(?:带|含|给|提供|是)?)\s*(?:outlook|gmail|proton|qq|163|foxmail|微软)?\s*原[邮油]/i;
     const denied = noOriginal.test(m) || (allowPostOverride && noOriginal.test(postText));
+    const noChange = /邮[箱件]?\s*(?:改不了|(?:不能|不可|无法|不支持)(?:修|更)?改)|(?:不能|不可|无法|不支持)\s*(?:修|更)?改[邮油]/;
+    const changeDenied = noChange.test(m) || (allowPostOverride && noChange.test(postText));
+    if (changeDenied && m && (noChange.test(m) || /改[邮油]|改绑|换绑/.test(m))) {
+      if (/(?<!不|不可|无法|不能|不支持)push/i.test(m)) m = /ns/i.test(m) ? 'NS邮箱Push' : '官方Push';
+      else if (!denied && /原[邮油]/.test(m)) m = '原邮';
+      else m = /账密/.test(m) ? '账密交付' : null;
+    }
     if (m && noOriginal.test(m)) {
       if (/(?<!不|不可|无法|不能)改邮/.test(m)) m = '改邮';
       else if (/(?<!不|不可|无法|不能)push/i.test(m)) m = /ns/i.test(m) ? 'NS邮箱Push' : '官方Push';
@@ -1791,9 +1798,9 @@
     }
     if (allowPostOverride && (!m || m === '原邮' || m === '改邮') &&
         /(?<!不|无|非)(?:账密交付|给账密)/.test(postText) &&
-        !/(?<!不|不可|无法|不能)(?:改邮|改绑|换绑)/.test(postText) &&
+        (changeDenied || !/(?<!不|不可|无法|不能)(?:改邮|改绑|换绑)/.test(postText)) &&
         (denied || !/原[邮油]|安全邮箱|push/i.test(postText))) return '账密交付';
-    if (allowPostOverride && /(?<![不无])可(?:以)?改邮/.test(postText) && /(?<![不无])可(?:以)?\s*push/i.test(postText)) return '改邮或官方Push';
+    if (allowPostOverride && !changeDenied && /(?<![不无])可(?:以)?改邮/.test(postText) && /(?<![不无])可(?:以)?\s*push/i.test(postText)) return '改邮或官方Push';
     if (allowPostOverride && postText && m === '改邮') {
       const hasExplicitChange = /改邮|改绑|修改(?:成你的|你的)?邮箱|换绑/i.test(postText);
       if (!hasExplicitChange) {
@@ -2063,7 +2070,7 @@
     }
     if (!amounts.has(Number(pricing.amount))) return false;
     const evidence = haveImage && pricing.price_source === 'image' ? pricing.price_evidence || '' : '';
-    const quotes = [...(text + '\n' + evidence).matchAll(/(?:总价|成交价|一口价|卖价|售价|价格|打包(?:总?价)?|转让价|实付卖家|预算|出价|收价|明盘|已出|已收)[ \t]*[|:：=]?[ \t]*[¥￥$€]?[ \t]*(\d+(?:\.\d+)?)|(?<![\d.]|(?:[年月季]付|(?<!手)续费|[年月季]费)[ \t]*[:：]?[ \t]*[¥￥$€]?[ \t]*)(\d+(?:\.\d+)?)[ \t]*(?:元|块|r|刀|cad|usd|cny)?[ \t]*(?:(?:打包|push|改[邮油]|原[邮油])[ \t]*)?(?:已出|已收|出|收|转让|合售|一起(?:出|收)|包push|包中介)/gi)];
+    const quotes = [...(text + '\n' + evidence).matchAll(/(?:总价|成交价|一口价|卖价|售价|价格|打包(?:总?价)?|转让价|实付卖家|预算|出价|收价|明盘|已出|已收)[ \t]*[|:：=]?[ \t]*[¥￥$€]?[ \t]*(\d+(?:\.\d+)?)|(?<![\d.]|(?:[年月季]付|(?<!手)续费|[年月季]费)[ \t]*[:：]?[ \t]*[¥￥$€]?[ \t]*)(\d+(?:\.\d+)?)[ \t]*(?:元|块|rmb|r|刀|cad|usd|cny)?[ \t]*(?:(?:打包|push|改[邮油]|原[邮油])[ \t]*)?(?:已出|已收|出|收|转让|合售|一起(?:出|收)|包push|包中介)/gi)];
     return !quotes.some(m => Number(m[1] || m[2]) === Number(pricing.amount));
   }
 
@@ -2519,7 +2526,7 @@
         }
       }
     }
-    const updates = [...current.matchAll(/(?:降价(?:到|至|为)|改价(?:到|至|为)?|现价|降价(?=\s*\d+\s*(?:元|r)?出))\s*[:：]?\s*[￥¥]?(\d+(?:\.\d+)?)\s*(?:元|r)?(?=出|[\s！!】\]）]|$)/gi)];
+    const updates = [...current.matchAll(/(?:降价(?:到|至|为)|改价(?:到|至|为)?|(?<!(?:官网|官方|原|市场|日常)[ \t]*)现价|降价(?=\s*\d+\s*(?:元|r)?出))\s*[:：]?\s*[￥¥]?(\d+(?:\.\d+)?)(?!\s*(?:元|块钱?|rmb|cny|r)?\s*(?:[一1每/／]\s*)?(?:个月|[月季年天]))\s*(?:元|rmb|cny|r)?(?=出|[\s！!】\]）]|$)/gi)];
     const outcome = explicitOutcome || leadingSold || lineOutcome || trailingSold;
     const updated = Number(outcome?.[1] || outcome?.[2] || updates.at(-1)?.[1]);
     if (updated > 0) {
@@ -3319,13 +3326,13 @@
     const amount = toFiniteNumber(pricing.amount);
     if (!text || !(amount > 0) || pricing.amount_max != null || pricing.explicit_total ||
         pricing.price_source === 'image' || !['total', 'quote', 'seller_quote'].includes(pricing.price_mode)) return null;
-    const rate = /(?<![\d.])([¥￥$€]?\s*(\d+(?:\.\d+)?)\s*(?:元|块钱?|刀|r|CNY|USD)?\s*[\/／]\s*(?:\d+(?:\.\d+)?\s*)?(?:[KMGT]B?(?![a-z])|流量))/gi;
+    const rate = /(?<![\d.])([¥￥$€]?\s*(\d+(?:\.\d+)?)\s*(?:元|块钱?|刀|RMB|r|CNY|USD)?\s*[\/／]\s*(?:\d+(?:\.\d+)?\s*)?(?:[KMGT]B?(?![a-z])|流量))/gi;
     for (const m of text.matchAll(rate)) {
       if (Number(m[2]) !== amount) continue;
       const prefix = text.slice(0, m.index);
       if (/(?:总价|一口价|买断|合计|实付)\s*[:：]?\s*$/.test(prefix)) continue;
       const rest = prefix + ' ' + text.slice(m.index + m[0].length);
-      if ([...rest.matchAll(/(?<![\d.])(\d+(?:\.\d+)?)\s*(?:元|块钱?|r|刀)?\s*(?:出|收)/gi)].some(q => Number(q[1]) === amount)) return null;
+      if ([...rest.matchAll(/(?<![\d.])(\d+(?:\.\d+)?)\s*(?:元|块钱?|rmb|r|刀)?\s*(?:出|收)/gi)].some(q => Number(q[1]) === amount)) return null;
       if (/(?:总价|一口价|买断|合计|实付)\s*[:：]?\s*[¥￥$€]?\s*\d/.test(rest)) return null;
       return m[1].trim();
     }
@@ -3643,10 +3650,11 @@
     const paygRunwayDays = isPaygDeal && servers.length === 1 && servers[0].computed.remainingDays !== null
       ? servers[0].computed.remainingDays
       : null;
+    // A package may be represented by one summary row with no billing data.
     const isBalanceOnlyDeal =
-      accountBalanceCny > 0 &&
+      accountBalanceCny > 0 && !isEffectiveBundled && servers.length <= 1 &&
       (servers.length === 0 ||
-        servers.every(
+        !rawIsBundled && servers.every(
           (s) =>
             s.computed.renewPrice === null &&
             !s.computed.expireDate &&
@@ -3939,9 +3947,11 @@
       const clauses = unitScopeText.split(/[，,。；;\n]/);
       const count = String.raw`(?:\d+(?:\.\d+)?[百千万w]?|[零一二两三四五六七八九十百千万]+)`;
       const measure = '(个(?!月)|套|台|张|份|人|位|件|只|单)';
-      const stock = new RegExp('(还?剩余?|还有|库存|余|招|缺|来|批量出|手里(?:面)?有|出)\\s*(' + count + ')\\s*' + measure, 'gi');
+      const stock = new RegExp('(还?剩余?|还有|库存|余|招|缺|来|批量出|手里(?:面)?有|(?:^|\\s)有|出)\\s*(' + count + ')\\s*' + measure, 'gi');
       const slots = new RegExp('(' + count + ')\\s*个?\\s*(?:坑位|车位)', 'gi');
       const minimum = new RegExp('(' + count + ')\\s*' + measure + '\\s*起(?:售|批|卖|购)', 'i').exec(countScope);
+      const soldCount = new RegExp('(' + count + ')\\s*' + measure + '\\s*已(?:经)?(?:全部?|都)?(?:出|售)', 'gi');
+      const historical = [...countScope.matchAll(soldCount)].some(m => stockCount(m[1]) === quantity);
       const available = clauses.some(part => [...part.matchAll(stock)].some(m =>
         (m[1] !== '出' || m[3] === '个') && stockCount(m[2]) === quantity &&
         (isSingleDealPost || ownEvidence.includes(part) ||
@@ -3951,13 +3961,27 @@
         stockCount(m[1]) === quantity && (isSingleDealPost || ownEvidence.includes(m[0]) ||
           (hasUnitBound && unitScopeText.slice(m.index + m[0].length).replace(/^[，,。；;\s]+/, '').startsWith(hasUnitBound[0]))));
       const bundle = /(?<!(?:最好|希望|可以|可|优先|支持|尽量)\s*(?:一下)?\s*)(?:打包|一起出|合售)(?!\s*(?:便宜|优惠|可议))/;
-      if ((available || slotCount) && (minimum ? stockCount(minimum[1]) !== quantity : !bundle.test(countScope))) quantity = null;
+      if ((available || slotCount || historical) && (minimum ? stockCount(minimum[1]) !== quantity : !bundle.test(countScope))) quantity = null;
     }
     if (dealTradeType === 'group_buy') quantity = null;
     // Arithmetic conservation & "剩余价值+Push出" inclusion invariants:
     // Priority: explicit buyer-pays declarations override arithmetic coincidences unless an explicit same-sentence equation folds the fee into the total.
     let includedFeeCny = priceMode === 'total' && priceAmountMaxCny === null && fee > 0 && fee < priceAmountCny ? fee : null;
     let includesTransferInTotal = Boolean(pricing.includes_transfer);
+    // A shared fee is not necessarily included. Require the written full fee
+    // and an exact breakdown, not just twice the model's buyer share.
+    if (effectivePushFeeStatus === 'split' && isSingleDealPost && !separateCharge &&
+        priceMode === 'total' && priceAmountMaxCny === null && !includedFeeCny &&
+        statedResidualCny !== null && statedPremiumCny !== null && priceAmountCny > 0 &&
+        deal.extra_buyer_fee_type === 'push_fee' && extraFeeCurrency === 'CNY') {
+      const fullFee = round2(priceAmountCny - statedResidualCny - statedPremiumCny);
+      const written = postText.match(/[+＋]\s*(?:push|过户|转移)费?\s*[¥￥]?(\d+(?:\.\d+)?)\s*(?:元|块|rmb|cny|r)?(?=\s*(?:平摊|对半|一人一半|各半|[+＋=＝，,。]|总共|合计|总价|$))/i);
+      if (written && fullFee > 0 && fullFee < priceAmountCny && Number(written[1]) === fullFee &&
+          (rawFeeCny === fullFee || round2(rawFeeCny * 2) === fullFee)) {
+        includedFeeCny = fullFee;
+        includesTransferInTotal = true;
+      }
+    }
     const candPushFeeCny = extraFee !== null
       ? extraFeeCny
       : (transferIncluded && !repeatedQuote && !singleMentionSamePushFee && deal.extra_buyer_fee_type === 'push_fee' ? rawFeeCny : 0);
@@ -4295,7 +4319,8 @@
       transferDisplay = (effectiveTransferMethod || '官方Push') + '（费用已计入报价）';
     } else if (includedFeeCny) {
       const method = effectiveTransferMethod || (isSingleDealPost && /push/i.test(postText) ? '官方Push' : null);
-      transferDisplay = method ? method + '（手续费已计入总支出）' : '手续费已计入总支出';
+      const feeLabel = effectivePushFeeStatus === 'split' ? '费用平摊，手续费已计入总支出' : '手续费已计入总支出';
+      transferDisplay = method ? method + '（' + feeLabel + '）' : feeLabel;
     } else if (effectivePushFeeStatus === 'split') {
       transferDisplay = (effectiveTransferMethod || '官方Push') + '（费用平摊）';
     } else if (sellerPaysTransfer) {

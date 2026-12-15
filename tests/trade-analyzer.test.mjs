@@ -151,7 +151,8 @@ test('evaluateTradeAnalysis computes DMIT CORONA with escrow, annual RMB renewal
   assert.equal(d.computed.renewDisplay.cycleLabel, '年付');
   assert.equal(d.computed.renewDisplay.cny, 333.26);
   assert.equal(d.computed.escrow.feeCny, 87.07);
-  assert.equal(d.servers[0].specs.ipQuality, null);
+  assert.equal(d.servers[0].specs.ipQuality, '双栈');
+  assert.doesNotMatch(d.servers[0].specs.ipQuality || '', /未提及/);
   assert.equal(d.servers[0].specs.bandwidth, '1Gbps');
   assert.equal(d.servers[0].specs.route, '三网优化 (电信/联通9929 · 移动CMIN2)');
 });
@@ -865,8 +866,9 @@ test('extractReportUrls and compactCheckPlaceSvgReport parse Check.Place SVGs, a
     ],
   };
   const unverified = api.evaluateTradeAnalysis(raw, '2026-12-13', FX, '', { reportTypes: [], imageCount: 0 });
-  assert.equal(unverified.deals[0].servers[0].specs.ipQuality, '卖家称全绿·低风险');
+  assert.equal(unverified.deals[0].servers[0].specs.ipQuality, '卖家称低风险');
   assert.equal(api.getSpecHighlightKind('IP质量', unverified.deals[0].servers[0].specs.ipQuality), null);
+  assert.equal(unverified.deals[0].servers[0].specs.ipChips.every((c) => c.kind !== 'good'), true);
 
   // With Check.Place report loaded, verified ip_quality stays green-highlighted
   const verified = api.evaluateTradeAnalysis(
@@ -884,8 +886,9 @@ test('extractReportUrls and compactCheckPlaceSvgReport parse Check.Place SVGs, a
     '',
     { reportTypes: ['Check.Place'], imageCount: 0 }
   );
-  assert.equal(verified.deals[0].servers[0].specs.ipQuality, '实测 · 原生家宽/低风险');
+  assert.equal(verified.deals[0].servers[0].specs.ipQuality, '原生IP · 家宽 · 低风险');
   assert.equal(api.getSpecHighlightKind('IP质量', verified.deals[0].servers[0].specs.ipQuality), 'good');
+  assert.equal(verified.deals[0].servers[0].specs.ipChips.every((c) => c.kind === 'good'), true);
   assert.deepEqual(verified.sourceLabels, ['实测:Check.Place']);
 
   // Multi-vendor buy query captures both HKCloudX and V6VPS
@@ -2227,11 +2230,11 @@ test('mixed IP and line evidence keeps negatives, platform unlock and separate s
   const servers = [{specs:{ip_quality:'卖家称未送中，回程绕路，低风险',unlock:'仅自制'}},
     {specs:{ip_quality:'原生IP，未被墙',route:'直连'}}];
   const [a,b] = api.evaluateTradeAnalysis({deals:[{servers}]},'2026-12-13',FX).deals[0].servers;
-  assert.equal(a.specs.ipQuality,'卖家称未送中，低风险');
+  assert.equal(a.specs.ipQuality,'卖家称低风险 · 未送中');
   assert.equal(a.specs.route,'卖家称回程绕路');
   assert.equal(a.specs.unlock,'仅自制');
   assert.equal(b.specs.route,'直连');
-  assert.equal(b.specs.ipQuality,'原生IP，未被墙');
+  assert.equal(b.specs.ipQuality,'原生IP · 未被墙');
 });
 
 test('local notice replaces copied fragments across scopes but preserves concrete restrictions', () => {
@@ -2475,4 +2478,2901 @@ test('a bundled balance is not an independent item if the pricing expression joi
   assert.equal(ds[0].computed.rawPriceText,'390+余额13U');
   assert.equal(ds[0].computed.premiumCny,null);
   assert.equal(evaluatePost('单卖余额\n390+余额13U出',[machine,credit]).length,2);
+});
+
+test('NQ bridge reads full terminal sections without requiring an enabled copy button', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const script = fs.readFileSync(new URL('../nodeseek-trade-ai.user.js', import.meta.url), 'utf8');
+  const sections = '硬件质量体检报告：\n' + 'CPU 数据\n'.repeat(1100) +
+    ',\x1b[H\x1b[2J\x1b[32mIP质量体检报告：IPv4\x1b[0m\r\n服务商： A B\r\n状态： 解锁 失败\n' +
+    'IP质量体检报告：IPv6\n服务商： A B\n状态： 屏蔽 受约束\n网络质量体检报告：IPv4\n';
+  let result;
+  const closed = new Promise(resolve => {
+    runInNewContext(script, {
+      location: new URL('https://nodequality.com/r/example#nsta-bridge=demo'),
+      window: { close: resolve },
+      setTimeout: queueMicrotask,
+      document: {
+        querySelector: selector => selector === '[sections]' ? { getAttribute: k => k === 'sections' ? sections : null } : null,
+        querySelectorAll: () => [{ disabled: true, textContent: '复制文本' }],
+      },
+      GM_setValue: (key, value) => { result = value; },
+    });
+  });
+  await closed;
+  assert.equal(result.reqId, 'demo');
+  const text = api.compactNqReportText(result.text);
+  assert.ok(text.length <= 6500);
+  assert.doesNotMatch(text, /\x1b/);
+  assert.match(text, /IPv4\n服务商： A B\n状态： 解锁 失败/);
+  assert.match(text, /IPv6\n服务商： A B\n状态： 屏蔽 受约束/);
+});
+
+test('quarterly valuation differentiates calendar quarters from fixed 90-day contracts', () => {
+  for (const [cycle, cycle_days, days, residual, premium] of [
+    ['quarterly', null, 92, 174.15, 45.85],
+    ['quarterly', 90, 92, 174.15, 45.85],
+    ['unknown', 90, 90, 178.02, 41.98],
+  ]) {
+    const server = monthlyServer('2027-01-25', { cycle, cycle_days, renew_price: 372.6 });
+    const [deal] = evaluatePost('季付 372.6元', [{ ...saleAt(220), servers: [server] }]);
+    const c = deal.servers[0].computed;
+    assert.deepEqual([c.remainingDays, c.cycleDays, c.residualCny, deal.computed.premiumCny], [43, days, residual, premium]);
+  }
+});
+
+test('calendar cycles keep the due day through short months, leap years and multi-term prepayment', () => {
+  for (const [cycle, today, end, days, amount] of [
+    ['quarterly', '2027-02-28', '2027-05-31', 92, 100],
+    ['quarterly', '2027-01-31', '2027-07-31', 89, 200],
+    ['quarterly', '2027-04-30', '2027-07-31', 92, 100],
+    ['semiannual', '2027-02-28', '2027-08-31', 184, 100],
+    ['semiannual', '2027-12-01', '2028-06-01', 183, 100],
+    ['annual', '2027-02-28', '2028-02-29', 366, 100],
+    ['annual', '2027-09-01', '2029-03-01', 366, 149.73],
+    ['annual', '2028-03-02', '2028-03-01', 366, 0],
+  ]) {
+    const deals = [{ servers: [monthlyServer(end, { cycle })] }];
+    const c = api.evaluateTradeAnalysis({ trade_type: 'sell', deals }, today, FX).deals[0].servers[0].computed;
+    assert.deepEqual([c.cycleDays, c.residualCny], [days, amount], cycle + ' ' + today);
+  }
+});
+
+test('day-only estimates and custom periods never infer dates from a nominal cycle', () => {
+  for (const [cycle, cycle_days, days] of [['quarterly', null, 90], ['semiannual', null, 180], ['annual', null, 365], ['quarterly', 100, 100]]) {
+    const server = monthlyServer(cycle_days ? '2027-01-25' : null, { cycle, cycle_days, remaining_days: 43, renew_price: days });
+    const [d] = evaluatePost('出', [{ servers: [server] }]);
+    assert.equal(d.computed.residualCny, 43);
+  }
+});
+
+test('controlled vocabulary normalizes structured and legacy specs into atomic chips without jargon', () => {
+  assert.match(api.SYSTEM_PROMPT, /"route_tier"\s*:/);
+  assert.match(api.SYSTEM_PROMPT, /"ip_flags"\s*:/);
+  assert.match(api.SYSTEM_PROMPT, /"ip_risk"\s*:/);
+  assert.match(api.SYSTEM_PROMPT, /"unlock_platforms"\s*:/);
+  assert.doesNotMatch(api.SYSTEM_PROMPT, /风险评级不一/);
+
+  // 1. Legacy dual-stack mixed-risk + verbose platform list upgrades cleanly
+  const legacyServers = [
+    {
+      specs: {
+        ip_info: '双栈',
+        ip_quality: 'IPv4 原生IP、极高风险；IPv6 原生IP、低风险',
+        unlock: 'IPv4：TikTok/Disney+/Netflix/Youtube/ChatGPT 解锁，Reddit 受约束；IPv6：TikTok 失败',
+      },
+    },
+    { specs: { ip_info: 'IPv4' } },
+    { specs: { ip_quality: '线路延迟50ms', streaming_unlock: '部分解锁' } },
+    { specs: { ip_quality: '未送中 · 部分解锁' } },
+  ];
+  const legacyRes = api.evaluateTradeAnalysis({ deals: [{ servers: legacyServers }] }, '2026-12-13', FX, '', { reportTypes: ['NQ'] }).deals[0].servers;
+  assert.deepEqual(legacyRes[0].specs.ipChips, [
+    { text: '双栈', kind: null },
+    { text: '原生IP', kind: 'good' },
+    { text: '部分库高风险', kind: 'amber' },
+  ]);
+  assert.equal(legacyRes[0].specs.unlock, 'NF/D+/TT/GPT/YT · IPv6部分受限');
+  assert.equal(legacyRes[0].specs.unlockKind, null);
+  assert.equal(legacyRes[1].specs.ipChips.length, 0);
+  assert.equal(legacyRes[2].specs.route, '线路延迟50ms');
+  assert.equal(legacyRes[2].specs.ipQuality, null);
+  assert.equal(legacyRes[2].specs.unlock, null);
+  assert.equal(legacyRes[3].specs.ipQuality, '未送中');
+
+  // 2. Structured controlled vocabulary renders crisp route/IP/unlock with deterministic colors
+  const structuredEv = api.evaluateTradeAnalysis(
+    {
+      trade_type: 'sell',
+      deals: [{
+        servers: [
+          {
+            label: 'DartNode 黑五款',
+            specs: {
+              cpu: 'AMD EPYC 9575F 4核',
+              route_tier: 'optimized', // model mistakenly says optimized for plain 163/4837/CMI
+              route_tags: ['163', '4837', 'CMI'],
+              route_note: '高延迟·重传',
+              ip_flags: ['双栈', '原生IP'],
+              ip_risk: 'mixed_high',
+              unlock_platforms: ['NF', 'GPT', 'TT', 'YT'],
+            },
+          },
+          {
+            label: 'Breezehost 独服',
+            specs: {
+              route_tier: 'detour',
+              route_tags: ['绕路'],
+              route_note: '绕美',
+              ip_flags: ['原生IP'],
+              ip_risk: 'medium',
+              unlock_platforms: ['TT', 'GPT', 'YT'],
+              unlock_note: 'NF仅自制',
+            },
+          },
+          {
+            label: 'GoMami HKG',
+            specs: {
+              route_tier: 'optimized',
+              route_tags: ['CTGGIA', '9929', 'CMIN2'],
+              ip_flags: ['广播IP'],
+              ip_risk: 'low',
+              unlock_platforms: ['NF', 'D+', 'TT', 'GPT', 'YT', 'Claude'],
+            },
+          },
+        ],
+      }],
+    },
+    '2026-12-13',
+    FX,
+    '',
+    { reportTypes: ['NQ'] }
+  );
+  const [s0, s1, s2] = structuredEv.deals[0].servers;
+  assert.equal(api.getSpecHighlightKind('CPU', s0.specs.cpu), 'good');
+  assert.equal(s0.specs.routeTier, 'direct');
+  assert.equal(s0.specs.routeKind, null);
+  assert.equal(s0.specs.route, '普通直连(163/4837/CMI) · 高延迟·重传');
+  assert.equal(s0.specs.unlock, 'NF/GPT/TT/YT');
+
+  assert.equal(s1.specs.routeTier, 'detour');
+  assert.equal(s1.specs.routeKind, 'warn');
+  assert.deepEqual(s1.specs.ipChips, [
+    { text: '原生IP', kind: 'good' },
+    { text: '中风险', kind: null },
+  ]);
+  assert.equal(s1.specs.unlock, 'TT/GPT/YT · NF仅自制');
+
+  assert.equal(s2.specs.routeTier, 'optimized');
+  assert.equal(s2.specs.routeKind, 'route');
+  assert.equal(s2.specs.route, 'CN2 GIA / 9929 / CMIN2');
+  assert.deepEqual(s2.specs.ipChips, [
+    { text: '广播IP', kind: null },
+    { text: '低风险', kind: 'good' },
+  ]);
+  assert.equal(s2.specs.unlock, 'NF/D+/TT/GPT/YT/Claude');
+  assert.equal(s2.specs.unlockKind, null);
+});
+
+test('route highlight never falsely paints plain 163/4837/CMI blue and handles EPYC 9575F + unknown IP quality', () => {
+  assert.equal(api.getSpecHighlightKind('线路', '三网回程 HE->163/4837/CMI，延迟约240-330ms，部分重传'), null);
+  assert.equal(api.getSpecHighlightKind('线路', '三网回程联通 AS4837'), 'route');
+  assert.equal(api.getSpecHighlightKind('线路', 'CN2 GIA / 9929 / CMIN2'), 'route');
+  assert.equal(api.getSpecHighlightKind('CPU', 'AMD EPYC 9575F 4核'), 'good');
+  assert.equal(api.getSpecHighlightKind('IP质量', 'ATT家宽·质量未知'), null);
+  assert.equal(api.getSpecHighlightKind('IP', '部分库高风险'), 'amber');
+  assert.equal(api.getSpecHighlightKind('IP', '仅IPv6'), 'amber');
+});
+
+test('title sold prefix 【出了】, buy-post 卖家称 scrubbing, and 被墙 pitfall deduplication work cleanly', () => {
+  const soldEv = api.evaluateTradeAnalysis(
+    { trade_type: 'sell', trade_status: 'active', deals: [{ status: 'active', servers: [{ label: '干杯ATT' }] }] },
+    '2026-12-13',
+    FX,
+    '',
+    { postText: '【出了】剩余价值+10出干杯att家宽4号线' }
+  );
+  assert.equal(soldEv.tradeStatus, 'sold');
+
+  const buyEv = api.evaluateTradeAnalysis(
+    {
+      trade_type: 'buy',
+      deals: [{
+        trade_type: 'buy',
+        servers: [{ label: 'Lightlayer', specs: { route: '三网优化（卖家称）', ip_quality: '卖家要求原生IP' } }],
+      }],
+    },
+    '2026-12-13',
+    FX
+  );
+  assert.equal(buyEv.deals[0].servers[0].specs.route, '三网优化');
+  assert.doesNotMatch(buyEv.deals[0].servers[0].specs.ipQuality, /卖家/);
+
+  const bundleEv = api.evaluateTradeAnalysis(
+    {
+      trade_type: 'sell',
+      pitfalls: ['非原邮', 'dc6 被墙', '其中一个 megabox 被墙'],
+      deals: [{
+        is_bundled: true,
+        servers: [
+          { label: 'Megabox', specs: { ip_flags: ['被墙'] }, pitfalls: ['被墙'] },
+          { label: 'DC6', specs: { ip_flags: ['被墙'] }, pitfalls: ['被墙'] },
+        ],
+      }],
+    },
+    '2026-12-13',
+    FX
+  );
+  assert.deepEqual(bundleEv.deals[0].servers[0].pitfalls, []);
+  assert.deepEqual(bundleEv.deals[0].servers[1].pitfalls, []);
+  assert.deepEqual(bundleEv.pitfalls, ['非原邮']);
+  assert.deepEqual(bundleEv.deals[0].servers[0].specs.ipChips, [{ text: '被墙', kind: 'warn' }]);
+
+  // Route terms leaked into legacy ip_quality (e.g. "卖家称三网优化") never stay in IP
+  const evoxt = api.evaluateTradeAnalysis(
+    { trade_type: 'sell', deals: [{ servers: [{ label: 'Evoxt', specs: { route: '三网优化', ip_quality: '卖家称三网优化' } }] }] },
+    '2026-12-13',
+    FX
+  );
+  assert.equal(evoxt.deals[0].servers[0].specs.ipQuality, null);
+  assert.deepEqual(evoxt.deals[0].servers[0].specs.ipChips, []);
+
+  // Unverified pre-order ATT residential IP merges 家宽+ATT家宽, drops duplicate 线路=家宽, and stays neutral
+  const preorder = api.evaluateTradeAnalysis(
+    { trade_type: 'sell', deals: [{ servers: [{ label: 'Blossom', specs: { route_tags: ['家宽'], ip_flags: ['家宽'], ip_risk: 'unknown', ip_note: 'ATT家宽' } }] }] },
+    '2026-12-13',
+    FX,
+    '',
+    { reportTypes: [], imageCount: 0 }
+  );
+  assert.deepEqual(preorder.deals[0].servers[0].specs.ipChips, [{ text: 'ATT家宽', kind: null }]);
+  assert.equal(preorder.deals[0].servers[0].specs.route, null);
+
+  // Per-server pitfalls like "megaboxip被墙" / "dc6被墙" dedup when IP already shows 被墙
+  const splitWall = api.evaluateTradeAnalysis(
+    {
+      trade_type: 'sell',
+      deals: [{
+        servers: [{ label: '搬瓦工 megabox', specs: { ip_flags: ['被墙'] }, pitfalls: ['megaboxip被墙'] }],
+      }],
+    },
+    '2026-12-13',
+    FX
+  );
+  assert.deepEqual(splitWall.deals[0].servers[0].pitfalls, []);
+  assert.deepEqual(splitWall.pitfalls, []);
+});
+
+test('rent merge guard, premium range formatter, honest unlocks, route detour/empty-opt, cross-item pitfalls, and legacy negations', () => {
+  // P1-1: rent merges ONLY when amount, currency, and cycle all match (no deposit/cross-currency/cross-cycle false merge)
+  assert.equal(api.canMergeRentWithRenew({ askingTotalCny: null, rawPriceText: '70元/月', renewDisplay: { cny: 100, cycleLabel: '月付', origText: null } }), false);
+  assert.equal(api.canMergeRentWithRenew({ askingTotalCny: null, rawPriceText: '100元/季', renewDisplay: { cny: 100, cycleLabel: '月付', origText: null } }), false);
+  assert.equal(api.canMergeRentWithRenew({ askingTotalCny: null, rawPriceText: '100元/月', renewDisplay: { cny: 670, cycleLabel: '月付', origText: '$100' } }), false);
+  assert.equal(api.canMergeRentWithRenew({ askingTotalCny: null, rawPriceText: '99元/月', renewDisplay: { cny: 100, cycleLabel: '月付', origText: null } }), false);
+  assert.equal(api.canMergeRentWithRenew({ askingTotalCny: null, rawPriceText: '月租70元，押金100元', renewDisplay: { cny: 100, cycleLabel: '月付', origText: null } }), false);
+  assert.equal(api.canMergeRentWithRenew({ askingTotalCny: null, rawPriceText: '原价出租，押金200元', renewDisplay: { cny: 100, cycleLabel: '月付', origText: null } }), false);
+  assert.equal(api.canMergeRentWithRenew({ askingTotalCny: null, rawPriceText: '原价出租 99刀/月', renewDisplay: { cny: 662.86, cycleLabel: '月付', origText: '$99' } }), true);
+  assert.equal(api.canMergeRentWithRenew({ askingTotalCny: null, rawPriceText: '$99/月', renewDisplay: { cny: 662.86, cycleLabel: '月付', origText: '$99' } }), true);
+  assert.equal(api.canMergeRentWithRenew({ askingTotalCny: null, rawPriceText: '799元/月', renewDisplay: { cny: 799, cycleLabel: '月付', origText: null } }), true);
+
+  // P1-2: collapsed summary shares formatPremiumDisplay for both positive and discount ranges
+  const rangePrem = api.formatPremiumDisplay({ premiumCny: 0, premiumMaxCny: 200 }, true);
+  assert.equal(rangePrem.isPar, false);
+  assert.equal(rangePrem.valText, '¥0~200');
+  assert.equal(rangePrem.tone, 'red');
+  const discRange = api.formatPremiumDisplay({ premiumCny: -10, premiumMaxCny: -30 }, false);
+  assert.equal(discRange.isDiscount, true);
+  assert.equal(discRange.label, '折价');
+  assert.equal(discRange.tone, 'green');
+  const parPrem = api.formatPremiumDisplay({ premiumCny: 0, premiumMaxCny: null }, false);
+  assert.equal(parPrem.isPar, true);
+  assert.equal(parPrem.valText, '原价');
+  assert.equal(parPrem.tone, 'green');
+
+  // P1-3: negative legacy unlocks (including 未全解锁) and 5-platform partial unlocks never falsely claim 全解锁
+  const negUnlock = api.normalizeStructuredSpecs({ unlock: 'Netflix 未解锁，ChatGPT 不可用' });
+  assert.equal(negUnlock.unlock, null);
+  assert.equal(api.normalizeStructuredSpecs({ unlock: '未全解锁' }).unlock, null);
+  const fiveOfSix = api.normalizeStructuredSpecs({ unlock_platforms: ['NF', 'D+', 'TT', 'GPT', 'YT'], unlock_note: 'Claude受限' });
+  assert.equal(fiveOfSix.unlock, 'NF/D+/TT/GPT/YT · Claude受限');
+  assert.equal(fiveOfSix.unlockKind, null);
+  const explicitAll = api.normalizeStructuredSpecs({ unlock_platforms: ['全解锁'] });
+  assert.equal(explicitAll.unlock, '全解锁');
+  assert.equal(explicitAll.unlockKind, 'good');
+
+  // P1-4: detour + 163/4837/CMI keeps detour (warn), and optimized with empty tags renders 优化线路
+  const detourPlain = api.normalizeStructuredSpecs({ route_tier: 'detour', route_tags: ['163', '4837', 'CMI'] });
+  assert.equal(detourPlain.routeTier, 'detour');
+  assert.equal(detourPlain.routeKind, 'warn');
+  assert.equal(detourPlain.route, '绕路(163/4837/CMI)');
+  const bareOpt = api.normalizeStructuredSpecs({ route_tier: 'optimized', route_tags: [] });
+  assert.equal(bareOpt.route, '优化线路');
+  assert.equal(bareOpt.routeKind, 'route');
+
+  // P1-5: cross-item pitfalls keep distinct flag per server
+  const crossEv = api.evaluateTradeAnalysis(
+    {
+      trade_type: 'sell',
+      pitfalls: ['Alpha送中', 'Beta被墙'],
+      deals: [{
+        is_bundled: true,
+        servers: [
+          { label: 'Alpha', specs: { ip_flags: ['被墙'] } },
+          { label: 'Beta', specs: { ip_flags: ['送中'] } },
+        ],
+      }],
+    },
+    '2026-12-13',
+    FX
+  );
+  assert.deepEqual(crossEv.pitfalls, ['Alpha送中', 'Beta被墙']);
+
+  // P2-1: legacy negations never emit positive/high-risk chips and 质量未知 stays neutral even with report
+  const negLegacy = api.normalizeStructuredSpecs({ ip_quality: '非原生、非家宽、无高风险' });
+  assert.deepEqual(negLegacy.ipFlags, []);
+  assert.equal(negLegacy.ipRisk, 'unknown');
+  const unknownWithReport = api.evaluateTradeAnalysis(
+    { trade_type: 'sell', deals: [{ servers: [{ label: 'Blossom', specs: { ip_quality: 'ATT家宽·质量未知' } }] }] },
+    '2026-12-13',
+    FX,
+    '',
+    { reportTypes: ['TQ'] }
+  );
+  assert.deepEqual(unknownWithReport.deals[0].servers[0].specs.ipChips, [{ text: 'ATT家宽', kind: null }]);
+});
+
+test('universal pricing invariants: retail price, baseline+tip, bare remaining amount vs days, unit*qty, buy caps, and IPv4 guard', () => {
+  // 1. Retail/pasted foreign lifetime price ($75) must not override leading CNY ask with transfer words (390工单改油出)
+  const [retail] = evaluatePost('390工单改油出邮局终身 250g\n75美元\n终身计划 - 一次性购买', [{
+    pricing: { price_mode: 'total', amount: 75, currency: 'USD' },
+    servers: [{ label: '邮局终身 250G', billing: { cycle: 'onetime', renew_price: 75, currency: 'USD', price_source: 'post' } }],
+  }]);
+  assert.equal(retail.computed.askingTotalCny, 390);
+  assert.equal(retail.computed.priceMode, 'total');
+
+  // 2. Baseline number + non-numeric tip (118+包烟钱) must NOT double as +¥118 premium
+  const [tip] = evaluatePost('求购 永久续费118，给118+包烟钱', [{
+    pricing: { price_mode: 'residual_plus_premium', amount: 118, currency: 'CNY', stated_residual_cny: 118 },
+    servers: [{ label: '续费118款', billing: { renew_price: 118, currency: 'CNY', cycle: 'annual', price_source: 'post' } }],
+  }], 'buy');
+  assert.equal(tip.computed.priceMode, 'negotiable');
+  assert.equal(tip.computed.premiumCny, null);
+  assert.equal(tip.computed.rawPriceText, '118+包烟钱');
+
+  // Legitimate equal residual & explicit premium ("剩余价值100，溢价100") still works
+  const [legitSame] = evaluatePost('出机器 剩余价值100元，溢价100出', [{
+    pricing: { price_mode: 'residual_plus_premium', amount: 100, currency: 'CNY', stated_residual_cny: 100 },
+    servers: [{ label: '机器' }],
+  }]);
+  assert.equal(legitSame.computed.priceMode, 'residual_plus_premium');
+  assert.equal(legitSame.computed.premiumCny, 100);
+
+  // 3. Bare "剩余200" without day unit must NOT become both ¥200 and 200 days
+  const [bareRem] = evaluatePost('出VPS，剩余200', [{
+    pricing: { price_mode: 'residual_only', stated_residual_cny: 200 },
+    servers: [{ label: 'VPS', billing: { renew_price: 300, currency: 'CNY', cycle: 'annual', remaining_days: 200, price_source: 'post' } }],
+  }]);
+  assert.equal(bareRem.servers[0].computed.remainingDays, null);
+  assert.equal(bareRem.computed.statedResidualCny, 200);
+
+  // Explicit "剩200天" is preserved
+  const [explicitDays] = evaluatePost('出VPS，剩余价值200元，剩200天', [{
+    pricing: { price_mode: 'residual_only', stated_residual_cny: 200 },
+    servers: [{ label: 'VPS', billing: { renew_price: 300, currency: 'CNY', cycle: 'annual', remaining_days: 200, price_source: 'post' } }],
+  }]);
+  assert.equal(explicitDays.servers[0].computed.remainingDays, 200);
+
+  // 4. Buy shorthand: 剩余收 -> residual_only even if model initially copied 130r/yr into total; 月付200以内 -> preserved in requirements
+  const [remBuy] = evaluatePost('剩余收台BestVM HK 130r/yr\nrt', [{
+    pricing: { price_mode: 'total', amount: 130, currency: 'CNY' },
+    requirements: ['年付130元/年'],
+    servers: [{ label: 'BestVM HK', billing: { renew_price: 130, currency: 'CNY', cycle: 'annual', price_source: 'post' } }],
+  }], 'buy');
+  assert.equal(remBuy.computed.priceMode, 'residual_only');
+  assert.equal(remBuy.computed.premiumCny, 0);
+  assert.deepEqual(remBuy.requirements, []);
+
+  const [capBuy] = evaluatePost('求购独服，月付200以内', [{
+    pricing: { price_mode: 'unknown' },
+    servers: [{ label: '独服' }],
+  }], 'buy');
+  assert.ok(capBuy.requirements.includes('月付200以内'));
+
+  const [multiRenew] = evaluatePost('出机器\n续费 10刀/20刀', [
+    { pricing: { price_mode: 'total', amount: 10, currency: 'USD' }, servers: [{ label: 'A' }] },
+    { pricing: { price_mode: 'total', amount: 20, currency: 'USD' }, servers: [{ label: 'B' }] },
+  ]);
+  assert.equal(multiRenew.computed.priceMode, 'unknown');
+
+  // 5. Unit price * quantity (300U/台，收三台) — escrow fee scales by quantity total
+  const [qtyBuy] = evaluatePost('收三台，300U/台，中介我出', [{
+    quantity: 3,
+    is_unit_price: true,
+    escrow: { mentioned: true, fee_payer: 'buyer' },
+    pricing: { price_mode: 'total', amount: 300, currency: 'USDT' },
+    servers: [{ label: 'VPS' }],
+  }], 'buy');
+  assert.equal(qtyBuy.computed.priceLabel, '单台预算');
+  assert.equal(qtyBuy.computed.quantity, 3);
+  assert.equal(qtyBuy.computed.isUnitPrice, true);
+  assert.equal(qtyBuy.computed.escrow.feeCny, Number((Number((qtyBuy.computed.askingTotalCny * 3).toFixed(2)) * 0.05).toFixed(2)));
+
+  // 6. Explicit IPv4 in server label/post strips hallucinated 仅IPv6, while IPv6 Only keeps it
+  const [v4Guard] = evaluatePost('出 KVM IPv4 VPS', [{
+    servers: [{ label: 'KVM IPv4 1C1G', specs: { ip_flags: ['仅IPv6'] } }],
+  }]);
+  assert.deepEqual(v4Guard.servers[0].specs.ipFlags, []);
+  const [v6Only] = evaluatePost('出 OVH IPv6 Only，无IPv4', [{
+    servers: [{ label: 'OVH IPv6 Only', specs: { ip_flags: ['仅IPv6'] } }],
+  }]);
+  assert.deepEqual(v6Only.servers[0].specs.ipFlags, ['仅IPv6']);
+
+  // 7. Invite chatter stripped cleanly from rawPriceText
+  const [cleanRaw] = evaluatePost('收机器，200左右，有意私信我', [{
+    pricing: { price_mode: 'negotiable', raw_price_text: '200左右，有意私信我' },
+    servers: [{ label: 'VPS' }],
+  }], 'buy');
+  assert.equal(cleanRaw.computed.rawPriceText, '200左右');
+});
+
+test('settings UX helpers, formula tooltips, and collapsed/idle bar invariants', () => {
+  // Preset detection & /models endpoint derivation
+  assert.equal(api.detectPresetId('https://api.deepseek.com'), 'deepseek_flash');
+  assert.equal(api.detectPresetId('https://api.deepseek.com/v1'), 'deepseek_flash');
+  assert.equal(api.detectPresetId('https://api.openai.com/v1'), 'openai_compat');
+  assert.equal(api.detectPresetId('https://openrouter.ai/api/v1'), 'openrouter');
+  assert.equal(api.detectPresetId('https://relay.example.com/v1'), 'custom');
+  assert.equal(api.detectPresetId(''), 'custom');
+
+  assert.equal(api.resolveModelsEndpointUrl('https://api.deepseek.com'), 'https://api.deepseek.com/models');
+  assert.equal(api.resolveModelsEndpointUrl('https://api.openai.com/v1'), 'https://api.openai.com/v1/models');
+  assert.equal(api.resolveModelsEndpointUrl('https://openrouter.ai/api/v1'), 'https://openrouter.ai/api/v1/models');
+  assert.equal(api.resolveModelsEndpointUrl('https://relay.example.com/v1/chat/completions'), 'https://relay.example.com/v1/models');
+  assert.equal(api.resolveModelsEndpointUrl('https://relay.example.com'), 'https://relay.example.com/v1/models');
+  assert.equal(api.resolveModelsEndpointUrl('not-a-url'), null);
+
+  // Formula tooltips for residual and premium (including stated premium discrepancy & balance)
+  const [dmit] = evaluatePost('溢价160出DMIT 月付10.9刀 2027-01-09到期 总价260', [{
+    pricing: { price_mode: 'total', amount: 260, currency: 'CNY', stated_premium: 160, stated_premium_currency: 'CNY' },
+    servers: [{ label: 'DMIT', billing: { price_source: 'post', renew_price: 10.9, currency: 'USD', cycle: 'monthly', remaining_days: 27, invoice_status: 'paid' } }],
+  }]);
+  const resTip = api.formatResidualTooltip(dmit);
+  const premTip = api.formatPremiumTooltip(dmit);
+  assert.ok(resTip && resTip.includes('$10.9') && resTip.includes('27/30天'), `unexpected resTip: ${resTip}`);
+  assert.ok(premTip && premTip.includes('总价 ¥260') && premTip.includes('残值') && premTip.includes('卖家标称 +¥160'), `unexpected premTip: ${premTip}`);
+
+  const [balDeal] = evaluatePost('总价280出机器，带余额50刀，月付10刀剩15天', [{
+    account_balance: 50,
+    account_balance_currency: 'USD',
+    pricing: { price_mode: 'total', amount: 280, currency: 'CNY' },
+    servers: [{ label: 'VPS', billing: { price_source: 'post', renew_price: 10, currency: 'USD', cycle: 'monthly', remaining_days: 15, invoice_status: 'paid' } }],
+  }]);
+  const balPremTip = api.formatPremiumTooltip(balDeal);
+  assert.ok(balPremTip && balPremTip.includes('残值') && balPremTip.includes('余额'), `unexpected balPremTip: ${balPremTip}`);
+
+  // UI invariants
+  const src = fs.readFileSync(new URL('../nodeseek-trade-ai.user.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /<span class="bar-summary-hint">点击展开<\/span>/);
+  assert.match(src, /id="nsta-expand-bar"[^>]*title="展开"/);
+  assert.match(src, /未配置 Key/);
+  const idleBlock = src.slice(src.indexOf("if (state.view === 'collapsed')"), src.indexOf('function updateProgress'));
+  assert.match(idleBlock, /<div class="idle-entry">/);
+  assert.match(idleBlock, /class="btn btn-idle" id="nsta-analyze"/);
+  assert.doesNotMatch(idleBlock.slice(idleBlock.indexOf('const hasApiKey')), /class="bar"|bar-brand/);
+  assert.match(src, /<details class="adv-details" id="nsta-adv-details">/);
+  const fetchBlock = src.slice(src.indexOf("querySelector('#nsta-fetch-models')"), src.indexOf("querySelector('#nsta-save-settings')"));
+  assert.doesNotMatch(fetchBlock, /\brender\(\)/);
+  assert.match(fetchBlock, /updateTestStatusInPlace/);
+  assert.match(fetchBlock, /seq !== modelFetchSeq/);
+  const collapsedBlock = src.slice(src.indexOf('function renderCollapsedSummary'), src.indexOf('function renderMain'));
+  assert.match(collapsedBlock, /ev\.tradeStatus === 'trading'/);
+  assert.match(collapsedBlock, /ev\.tradeStatus === 'closed'/);
+});
+
+test('collision and synonym regressions: bundle total, cross-item renewal, foreign deal, equal residual+premium, push dedup, multi-buy +N, sold 19出了, unlock dedup', () => {
+  // P0-1: Bundled total with per-machine renewal must NOT multiply by quantity
+  for (const modelUnitFlag of [false, true]) {
+    const [bundled] = evaluatePost('出两台 VPS，每台年付100元，打包总价300，走中介', [{
+      is_bundled: true,
+      quantity: 2,
+      is_unit_price: modelUnitFlag,
+      escrow: { mentioned: true, fee_payer: 'buyer' },
+      pricing: { price_mode: 'total', amount: 300, currency: 'CNY' },
+      servers: [
+        { label: 'VPS A', billing: { renew_price: 100, currency: 'CNY', cycle: 'annual', price_source: 'post' } },
+        { label: 'VPS B', billing: { renew_price: 100, currency: 'CNY', cycle: 'annual', price_source: 'post' } },
+      ],
+    }]);
+    assert.equal(bundled.computed.askingTotalCny, 300);
+    assert.equal(bundled.computed.isUnitPrice, false);
+    assert.equal(bundled.computed.quantity, null);
+    assert.equal(bundled.computed.escrow.feeCny, 15);
+  }
+
+  // P0-2: Cross-item renewal amount colliding with another item's sale price must NOT delete the sale price
+  const [itemA, itemB] = evaluatePost('A 年付100元，售价80元；B 年付60元，100元转让', [
+    { pricing: { price_mode: 'total', amount: 80, currency: 'CNY' }, servers: [{ label: 'A', billing: { renew_price: 100, currency: 'CNY', cycle: 'annual', price_source: 'post' } }] },
+    { pricing: { price_mode: 'total', amount: 100, currency: 'CNY' }, servers: [{ label: 'B', billing: { renew_price: 60, currency: 'CNY', cycle: 'annual', price_source: 'post' } }] },
+  ]);
+  assert.equal(itemA.computed.askingTotalCny, 80);
+  assert.equal(itemB.computed.askingTotalCny, 100);
+
+  // Even without 转让 verb, A's renewal 100 must not erase B's price 100
+  const [, itemBNoVerb] = evaluatePost('A 年付100元，售价80元；B 年付60元，100元', [
+    { pricing: { price_mode: 'total', amount: 80, currency: 'CNY' }, servers: [{ label: 'A', billing: { renew_price: 100, currency: 'CNY', cycle: 'annual', price_source: 'post' } }] },
+    { pricing: { price_mode: 'total', amount: 100, currency: 'CNY' }, servers: [{ label: 'B', billing: { renew_price: 60, currency: 'CNY', cycle: 'annual', price_source: 'post' } }] },
+  ]);
+  assert.equal(itemBNoVerb.computed.askingTotalCny, 100);
+
+  // P1-1: Foreign transaction outcome price must NOT be overwritten by leading CNY title ask
+  const [fxSold] = evaluatePost('300出VPS，已成交30刀', [{
+    pricing: { price_mode: 'total', amount: 30, currency: 'USD' },
+    servers: [{ label: 'VPS' }],
+  }]);
+  assert.equal(fxSold.computed.askingTotalCny, 200.76);
+
+  // P1-2: Equal residual and premium ("残值50+50出") must be preserved
+  const [eqPrem] = evaluatePost('残值50+50出，剩余50天', [{
+    pricing: { price_mode: 'residual_plus_premium', amount: 50, currency: 'CNY', stated_residual_cny: 50 },
+    servers: [{ label: 'VPS', billing: { renew_price: 365, currency: 'CNY', cycle: 'annual', remaining_days: 50, price_source: 'post' } }],
+  }]);
+  assert.equal(eqPrem.computed.priceMode, 'residual_plus_premium');
+  assert.equal(eqPrem.computed.premiumCny, 50);
+  assert.equal(eqPrem.computed.askingTotalCny, 100);
+
+  // Push fee double-counting & synonym "+" immunity ("口令红包+转移码")
+  const [pushUnknown] = evaluatePost('20元 Push 出，口令红包+转移码', [{
+    pricing: { price_mode: 'unknown' },
+    extra_buyer_fee: 20,
+    extra_buyer_fee_currency: 'CNY',
+    push_fee_status: 'buyer_pays',
+    transfer_method: '官方Push',
+    servers: [{ label: 'VPS' }],
+  }]);
+  assert.equal(pushUnknown.computed.askingTotalCny, 20);
+  assert.equal(pushUnknown.computed.extraFee, null);
+  assert.equal(pushUnknown.computed.pushFeeStatus, 'unknown');
+
+  const [pushDup] = evaluatePost('已出 20元 push 出bero 4.9o 七天款\n20元 push 出bero 4.9o 七天款', [{
+    pricing: { price_mode: 'total', amount: 20, currency: 'CNY' },
+    extra_buyer_fee: 20,
+    extra_buyer_fee_currency: 'CNY',
+    push_fee_status: 'buyer_pays',
+    transfer_method: '官方Push',
+    servers: [{ label: 'VPS' }],
+  }]);
+  assert.equal(pushDup.computed.askingTotalCny, 20);
+  assert.equal(pushDup.computed.extraFee, null);
+  assert.equal(pushDup.computed.pushFeeStatus, 'unknown');
+
+  // Top-level buyer_pays must not leak back after "20元 push 出" clears it
+  const topLeakRes = api.evaluateTradeAnalysis({
+    is_trade_post: true,
+    trade_type: 'sell',
+    trade_status: 'sold',
+    push_fee_status: 'buyer_pays',
+    transfer_method: '官方Push',
+    deals: [{
+      pricing: { price_mode: 'unknown' },
+      extra_buyer_fee: 20,
+      extra_buyer_fee_currency: 'CNY',
+      push_fee_status: 'buyer_pays',
+      servers: [{ label: 'Bero 4.9o' }],
+    }],
+  }, '2026-12-14', FX, null, { postText: '【已出】20元 push 出bero 4.9o 七天款\n口令红包+转移码' });
+  assert.equal(topLeakRes.deals[0].computed.askingTotalCny, 20);
+  assert.equal(topLeakRes.deals[0].computed.extraFee, null);
+  assert.equal(topLeakRes.deals[0].computed.pushFeeStatus, 'unknown');
+  assert.equal(topLeakRes.deals[0].computed.transferDisplay, '官方Push');
+
+  // Genuine separate equal Push fee is still preserved
+  const [pushReal] = evaluatePost('20元出，另付20元push费', [{
+    pricing: { price_mode: 'total', amount: 20, currency: 'CNY' },
+    extra_buyer_fee: 20,
+    extra_buyer_fee_currency: 'CNY',
+    push_fee_status: 'buyer_pays',
+    transfer_method: '官方Push',
+    servers: [{ label: 'VPS' }],
+  }]);
+  assert.equal(pushReal.computed.askingTotalCny, 20);
+  assert.equal(pushReal.computed.extraFee, 20);
+  assert.equal(pushReal.computed.pushFeeStatus, 'buyer_pays');
+
+  // Multi-tier buy +N / +N~M premiums must convert from total to residual_plus_premium
+  const [origBuy, changeBuy] = evaluatePost('收 DMIT\n原邮 +1400\n改邮 +1000', [
+    { pricing: { price_mode: 'total', amount: 1400, currency: 'CNY' }, servers: [{ label: '原邮' }] },
+    { pricing: { price_mode: 'total', amount: 1000, currency: 'CNY' }, servers: [{ label: '改邮' }] },
+  ], 'buy');
+  assert.equal(origBuy.computed.priceMode, 'residual_plus_premium');
+  assert.equal(origBuy.computed.premiumCny, 1400);
+  assert.equal(changeBuy.computed.priceMode, 'residual_plus_premium');
+  assert.equal(changeBuy.computed.premiumCny, 1000);
+
+  const [r1, r2, r3] = evaluatePost('收三款\nA +150\nB +50～80\nC +100～200', [
+    { pricing: { price_mode: 'total', amount: 150, currency: 'CNY' }, servers: [{ label: 'A' }] },
+    { pricing: { price_mode: 'total', amount: 50, amount_max: 80, currency: 'CNY' }, servers: [{ label: 'B' }] },
+    { pricing: { price_mode: 'total', amount: 100, amount_max: 200, currency: 'CNY' }, servers: [{ label: 'C' }] },
+  ], 'buy');
+  assert.equal(r1.computed.priceMode, 'residual_plus_premium');
+  assert.equal(r1.computed.premiumCny, 150);
+  assert.equal(r2.computed.priceMode, 'residual_plus_premium');
+  assert.equal(r2.computed.premiumCny, 50);
+  assert.equal(r2.computed.premiumMaxCny, 80);
+  assert.equal(r3.computed.priceMode, 'residual_plus_premium');
+  assert.equal(r3.computed.premiumCny, 100);
+  assert.equal(r3.computed.premiumMaxCny, 200);
+
+  // Colloquial sold update "19出了" overrides older ask 25
+  const [sold19] = evaluatePost('25出小鸡\n19出了', [{
+    pricing: { price_mode: 'total', amount: 25, currency: 'CNY' },
+    servers: [{ label: '小鸡' }],
+  }]);
+  assert.equal(sold19.status, 'sold');
+  assert.equal(sold19.computed.askingTotalCny, 19);
+
+  // Unlock self-contradiction: D+ in unlock_note as 待支持 strips D+ from unlocked platforms
+  const [unlockClean] = evaluatePost('出 VPS', [{
+    servers: [{ label: 'VPS', specs: { unlock_platforms: ['NF', 'D+', 'GPT'], unlock_note: 'D+待支持' } }],
+  }]);
+  assert.equal(unlockClean.servers[0].specs.unlock, 'NF/GPT · D+待支持');
+});
+
+test('bundle residual count, explicit discounted price priority, arithmetic Push inclusion, market quote filter, and concurrent image fetch', async () => {
+  // 1a. Identical 2-machine bundle (#1122968): single stays 1x, bundled scales 2x
+  const [singleVm, bundleVm] = evaluatePost(
+    '明盘出2台一样的Virmach有要的6块钱口令红包一台，两台10元打包。\n年付 16.69刀/年\n到期 2026/12/20',
+    [
+      { title: '单台出', is_bundled: false, pricing: { price_mode: 'total', amount: 6, currency: 'CNY' }, servers: [{ label: 'Virmach', billing: { renew_price: 16.69, currency: 'USD', cycle: 'annual', remaining_days: 6, price_source: 'post' } }] },
+      { title: '两台打包', is_bundled: true, pricing: { price_mode: 'total', amount: 10, currency: 'CNY' }, servers: [{ label: 'Virmach', billing: { renew_price: 16.69, currency: 'USD', cycle: 'annual', remaining_days: 6, price_source: 'post' } }] },
+    ]
+  );
+  assert.equal(singleVm.computed.machineResidualCny, 1.84);
+  assert.equal(bundleVm.computed.bundledIdenticalCount, 2);
+  assert.equal(bundleVm.computed.machineResidualCny, 3.68);
+  assert.equal(bundleVm.computed.premiumCny, 6.32);
+
+  // 1b. Account 1号4机 bundle (#1106906) with only 1 server residual must NOT compute full bundle premium
+  const [acct4] = evaluatePost(
+    '【出】明盘出 1号4机 搬瓦工 US The DC9 Plan 750G 年付$35.42\n如题。明盘5500',
+    [{
+      is_bundled: true,
+      pricing: { price_mode: 'total', amount: 5500, currency: 'CNY' },
+      servers: [{ label: '搬瓦工 DC9', billing: { renew_price: 35.42, currency: 'USD', cycle: 'annual', remaining_days: 100, price_source: 'post' } }],
+    }]
+  );
+  assert.equal(acct4.computed.askingTotalCny, 5500);
+  assert.equal(acct4.computed.machineResidualCny, null);
+  assert.ok(acct4.computed.partialResidualCny > 0);
+  assert.equal(acct4.computed.residualKnownCount, 1);
+  assert.equal(acct4.computed.residualTotalCount, 4);
+  assert.equal(acct4.computed.premiumCny, null);
+  assert.equal(acct4.computed.premiumPending, true);
+
+  // 2. Seller explicit discounted ask beats dynamic proration (#1092644 & #1126655)
+  const [disc86] = evaluatePost('折价8折出 Cloudcone\n到期 27/7/8 剩余价值¥108 可8折出 86', [{
+    pricing: { price_mode: 'residual_discount_rate', discount_rate: 0.8 },
+    servers: [{ label: 'Cloudcone', billing: { renew_price: 24, currency: 'USD', cycle: 'annual', remaining_days: 206, price_source: 'post' } }],
+  }]);
+  assert.equal(disc86.computed.askingTotalCny, 86);
+
+  const [disc267] = evaluatePost('剩余价值约 296 元。按九折267元出，改邮出', [{
+    pricing: { price_mode: 'residual_discount_rate', discount_rate: 0.9 },
+    servers: [{ label: '搬瓦工 DC9', billing: { renew_price: 49.9, currency: 'USD', cycle: 'quarterly', remaining_days: 79, price_source: 'post' } }],
+  }]);
+  assert.equal(disc267.computed.askingTotalCny, 267);
+
+  // Explicit amount inside residual_discount_rate also wins (without confusing discount number 8 for ¥8)
+  const [discAmt] = evaluatePost('折扣出 VPS', [{
+    pricing: { price_mode: 'residual_discount_rate', discount_rate: 0.8, amount: 86, currency: 'CNY' },
+    servers: [{ label: 'VPS', billing: { renew_price: 365, currency: 'CNY', cycle: 'annual', remaining_days: 100, price_source: 'post' } }],
+  }]);
+  assert.equal(discAmt.computed.askingTotalCny, 86);
+  const [discNumTrap] = evaluatePost('8折出 VPS', [{
+    pricing: { price_mode: 'residual_discount_rate', discount_rate: 0.8, amount: 8, currency: 'CNY' },
+    servers: [{ label: 'VPS', billing: { renew_price: 365, currency: 'CNY', cycle: 'annual', remaining_days: 100, price_source: 'post' } }],
+  }]);
+  assert.equal(discNumTrap.computed.askingTotalCny, 80);
+
+  // 3. Arithmetic Push fee conservation (#1095366): 15 + 10 + 5 = 30 -> Push fee already included
+  const [pushSum] = evaluatePost('剩余24天 剩余价值是15，push费用10块。 30元出~ 相当于溢价5块~', [{
+    pricing: { price_mode: 'total', amount: 30, currency: 'CNY', stated_residual_cny: 15, stated_premium: 5, stated_premium_currency: 'CNY' },
+    extra_buyer_fee: 10,
+    extra_buyer_fee_currency: 'CNY',
+    extra_buyer_fee_type: 'push_fee',
+    push_fee_status: 'buyer_pays',
+    transfer_method: '官方Push',
+    servers: [{ label: 'ISVORO', billing: { renew_price: 18.75, currency: 'CNY', cycle: 'monthly', remaining_days: 24, price_source: 'post' } }],
+  }]);
+  assert.equal(pushSum.computed.askingTotalCny, 30);
+  assert.equal(pushSum.computed.includedFeeCny, 10);
+  assert.equal(pushSum.computed.machinePriceCny, 20);
+  assert.equal(pushSum.computed.extraFee, null);
+  assert.equal(pushSum.computed.pushFeeStatus, 'included');
+  assert.equal(pushSum.computed.premiumCny, 5);
+
+  // 4. Concurrent image preparation preserves order and uses <= 8000ms timeout
+  let maxInFlight = 0;
+  let inFlight = 0;
+  let seenTimeout = null;
+  const imgEntries = ['a', 'b', 'c', 'd'].map((id) => ({ url: `https://img.example.com/${id}.png` }));
+  const imgRes = await api.prepareImagesForLlm(imgEntries, api.DEFAULT_CONFIG, null, {
+    request: async ({ url, timeout }) => {
+      seenTimeout = timeout;
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, url.endsWith('a.png') ? 35 : 10));
+      inFlight--;
+      return { status: 200, response: { type: 'image/png', url } };
+    },
+    resize: async (blob) => `data:image/png;base64,${blob.url.slice(-5, -4)}`,
+  });
+  assert.ok(maxInFlight >= 2, `expected concurrent fetch, maxInFlight=${maxInFlight}`);
+  assert.ok(seenTimeout <= 8000, `expected <=8000ms timeout, got ${seenTimeout}`);
+  assert.deepEqual(imgRes.images.map((x) => x.url), [
+    'data:image/png;base64,a',
+    'data:image/png;base64,b',
+    'data:image/png;base64,c',
+    'data:image/png;base64,d',
+  ]);
+});
+
+test('multi-deal buy OP escrow payer, 剩余出 residual_only, 共N出 total, and machine+balance split discount price', () => {
+  // 1. Multi-deal buy post where OP writes "中介费我出" must assign fee_payer=buyer, never seller
+  const buyEscrow = api.evaluateTradeAnalysis({
+    is_trade_post: true,
+    trade_type: 'buy',
+    escrow: { mentioned: true, fee_payer: 'seller' },
+    deals: [
+      { title: 'Lift S', pricing: { price_mode: 'residual_plus_premium', amount: 400 }, escrow: { mentioned: true, fee_payer: 'seller' }, servers: [{ label: 'Lift S' }] },
+      { title: 'Lift M', pricing: { price_mode: 'residual_plus_premium', amount: 300 }, servers: [{ label: 'Lift M' }] },
+    ],
+  }, '2026-12-14', FX, null, { postText: '收ppflight\nlift s 溢价400\nlift m 溢价300\n中介费我出' });
+  assert.equal(buyEscrow.deals[0].computed.escrow.payer, 'buyer');
+  assert.equal(buyEscrow.deals[1].computed.escrow.payer, 'buyer');
+  assert.match(buyEscrow.deals[0].computed.escrow.label, /买家付中介/);
+
+  // 2. Single sell post with leading "剩余出" recovers residual_only even when pasted Check.Place report contains UTC +0000 / kernel +3659 / ASCII +    5437
+  const [remSell] = evaluatePost('剩余出一台PQS 日本CN2原生 续费550/年\nEtc/UTC UTC +0000\nmodule_el8.9.0+3659+9c8643f3\n +    5437     +    1254', [{
+    pricing: { price_mode: 'unknown' },
+    servers: [{ label: 'PQS', billing: { renew_price: 550, currency: 'CNY', cycle: 'annual', price_source: 'post' } }],
+  }]);
+  assert.equal(remSell.computed.priceMode, 'residual_only');
+  assert.equal(remSell.computed.premiumCny, 0);
+
+  // 3. Explicit joint total "剩余价值13+溢价10 共23出" sets total ¥23 while preserving residual & premium
+  const [joint23] = evaluatePost('【已出】vps.taxi 3刀/月\n剩余价值13+溢价10 共23出', [{
+    pricing: { price_mode: 'residual_plus_premium', amount: 10, stated_residual_cny: 13 },
+    servers: [{ label: 'vps.taxi', billing: { renew_price: 3, currency: 'USD', cycle: 'monthly', price_source: 'post' } }],
+  }]);
+  assert.equal(joint23.computed.priceMode, 'total');
+  assert.equal(joint23.computed.askingTotalCny, 23);
+  assert.equal(joint23.computed.statedResidualCny, 13);
+  assert.equal(joint23.computed.statedPremiumCny, 10);
+
+  // 4. Machine deal split alongside a separate balance deal still recovers "可8折出 86" (#1092644)
+  const [cloudcone, balDeal] = evaluatePost(
+    '折价8折出 Cloudcone\n到期 27/7/8 剩余价值¥108 可8折出 86\n需要可以打包75折账号余额 余额还剩$16.95',
+    [
+      { title: 'Cloudcone Budget', pricing: { price_mode: 'residual_discount_rate', discount_rate: 0.8 }, servers: [{ label: 'Cloudcone', billing: { renew_price: 24, currency: 'USD', cycle: 'annual', remaining_days: 206, price_source: 'post' } }] },
+      { title: '账号余额打包', account_balance: 16.95, account_balance_currency: 'USD', pricing: { price_mode: 'residual_discount_rate', discount_rate: 0.75 }, servers: [] },
+    ]
+  );
+  assert.equal(cloudcone.computed.askingTotalCny, 86);
+  assert.equal(balDeal.computed.priceMode, 'residual_discount_rate');
+});
+
+test('200-post audit invariants: Push-inclusive totals, N push收, verified equations, dual-currency, trailing 已出, multi 剩余出, catalog conflict, quantity decoupling, and OP upgrade filter', () => {
+  // 1a. #1120759: 16+6=22元出 -> includedFeeCny=6, extraFee=null, no double Push fee
+  const [shandun] = evaluatePost('剩余价值出shandun\n剩余价值出 但需要自己支付1刀push费\n就算6元\n剩余价值16元 16+6=22元出', [{
+    pricing: { price_mode: 'total', amount: 22, currency: 'CNY', stated_residual_cny: 16 },
+    extra_buyer_fee: 1,
+    extra_buyer_fee_currency: 'USD',
+    extra_buyer_fee_type: 'push_fee',
+    push_fee_status: 'buyer_pays',
+    transfer_method: '官方Push',
+    servers: [{ label: 'shandun', billing: { renew_price: 3, currency: 'USD', cycle: 'monthly', remaining_days: 22, price_source: 'post' } }],
+  }]);
+  assert.equal(shandun.computed.askingTotalCny, 22);
+  assert.equal(shandun.computed.includedFeeCny, 6);
+  assert.equal(shandun.computed.machinePriceCny, 16);
+  assert.equal(shandun.computed.extraFee, null);
+  assert.equal(shandun.computed.pushFeeStatus, 'included');
+
+  // 1b. #1080744: 转移费用为 300 元，加上机器安装费和 1 个月的月费 395 元，总价合计为 695 元
+  const [ovh695] = evaluatePost('出几台 ovh ks5a\n转移费用为 300 元，加上机器安装费和 1 个月的月费 395 元，总价合计为 695 元。', [{
+    pricing: { price_mode: 'total', amount: 695, currency: 'CNY' },
+    extra_buyer_fee: 300,
+    extra_buyer_fee_currency: 'CNY',
+    extra_buyer_fee_type: 'push_fee',
+    push_fee_status: 'buyer_pays',
+    transfer_method: '官方Push',
+    servers: [{ label: 'OVH KS-5-A', billing: { renew_price: 26.99, currency: 'EUR', cycle: 'monthly', remaining_days: 22, price_source: 'post' } }],
+  }]);
+  assert.equal(ovh695.computed.askingTotalCny, 695);
+  assert.equal(ovh695.computed.includedFeeCny, 300);
+  assert.equal(ovh695.computed.machinePriceCny, 395);
+  assert.equal(ovh695.computed.extraFee, null);
+  assert.equal(ovh695.computed.pushFeeStatus, 'included');
+
+  // 1c. #1100555 & #1119734: 剩余价值+push出 -> fee included in total, premiumPending=true, not 不包Push
+  const [remPush] = evaluatePost('【出】剩余价值+push出台007idc拼团\n剩余价值60\n总价70', [{
+    pricing: { price_mode: 'total', amount: 70, currency: 'CNY', stated_residual_cny: 60 },
+    push_fee_status: 'buyer_pays',
+    transfer_method: '官方Push',
+    servers: [{ label: '007idc', billing: { renew_price: 19.9, currency: 'CNY', cycle: 'monthly', remaining_days: 77, price_source: 'post' } }],
+  }]);
+  assert.equal(remPush.computed.askingTotalCny, 70);
+  assert.equal(remPush.computed.premiumCny, null);
+  assert.equal(remPush.computed.premiumPending, true);
+  assert.match(remPush.computed.transferDisplay, /费用已计入报价/);
+
+  // 1d. #1118130: 75push收一台 -> total budget ¥75, NOT Push fee ¥75
+  const [pushBuy] = evaluatePost('75push收一台 BestVM JP BGP-B 月付11r', [{
+    pricing: { price_mode: 'unknown' },
+    extra_buyer_fee: 75,
+    extra_buyer_fee_currency: 'CNY',
+    extra_buyer_fee_type: 'push_fee',
+    push_fee_status: 'buyer_pays',
+    transfer_method: '官方Push',
+    servers: [{ label: 'BestVM JP', billing: { renew_price: 11, currency: 'CNY', cycle: 'monthly', price_source: 'post' } }],
+  }], 'buy');
+  assert.equal(pushBuy.computed.askingTotalCny, 75);
+  assert.equal(pushBuy.computed.extraFee, null);
+  assert.equal(pushBuy.computed.pushFeeStatus, 'unknown');
+
+  // 2a. #1117939: trailing title "128已出" -> sold total ¥128
+  const [trailSold] = evaluatePost('【nq存档】dartnode休斯顿 13.99不限流量 128已出', [{
+    pricing: { price_mode: 'unknown' },
+    servers: [{ label: 'DartNode' }],
+  }]);
+  assert.equal(trailSold.status, 'sold');
+  assert.equal(trailSold.computed.askingTotalCny, 128);
+
+  // 2b. #1120062 (124+50=174) & #1121001 (买家实付：23.19+8.5+30=61.69元)
+  const [eq174] = evaluatePost('【已出】+50 出干杯云家宽\n剩余价值124+50=174', [{
+    pricing: { price_mode: 'residual_plus_premium', amount: 50, currency: 'CNY', stated_residual_cny: 124 },
+    servers: [{ label: '干杯云' }],
+  }]);
+  assert.equal(eq174.computed.askingTotalCny, 174);
+  assert.equal(eq174.computed.statedResidualCny, 124);
+  assert.equal(eq174.computed.statedPremiumCny, 50);
+
+  const [eq61] = evaluatePost('【预出】VMISS\n买家出PUSH（5CAD，约23.19元）\n剩余价值约：8.5元\n溢价：30元\n买家实付：23.19+8.5+30=61.69元', [{
+    pricing: { price_mode: 'residual_plus_premium', amount: 30, currency: 'CNY', stated_residual_cny: 8.5 },
+    extra_buyer_fee: 5,
+    extra_buyer_fee_currency: 'CAD',
+    extra_buyer_fee_type: 'push_fee',
+    push_fee_status: 'buyer_pays',
+    transfer_method: '官方Push',
+    servers: [{ label: 'VMISS' }],
+  }]);
+  assert.equal(eq61.computed.askingTotalCny, 61.69);
+  assert.equal(eq61.computed.includedFeeCny, 23.19);
+  assert.equal(eq61.computed.extraFee, null);
+
+  // 2c. #1120937: 总价210u/1500r -> prefer explicit CNY ¥1500 and keep 210 USDT note
+  const [dual1500] = evaluatePost('出机，dmit.corona，总价210u/1500r\n总价210u或者1500，优先u支付', [{
+    pricing: { price_mode: 'total', amount: 210, currency: 'USDT' },
+    servers: [{ label: 'DMIT Corona' }],
+  }]);
+  assert.equal(dual1500.computed.askingTotalCny, 1500);
+  assert.ok(dual1500.requirements.some((r) => /210\s*USDT/i.test(r)));
+
+  // 2d. #1120410: multi-item title "剩余不包push出两台datawave" -> both residual_only
+  const [dw1, dw2] = evaluatePost('剩余不包push出两台datawave（HK和JP STD）\nhk 20r/月\njp 21.6r/月', [
+    { pricing: { price_mode: 'unknown' }, servers: [{ label: 'HK', billing: { renew_price: 20, currency: 'CNY', cycle: 'monthly', remaining_days: 18, price_source: 'post' } }] },
+    { pricing: { price_mode: 'unknown' }, servers: [{ label: 'JP', billing: { renew_price: 21.6, currency: 'CNY', cycle: 'monthly', remaining_days: 4, price_source: 'post' } }] },
+  ]);
+  assert.equal(dw1.computed.priceMode, 'residual_only');
+  assert.equal(dw2.computed.priceMode, 'residual_only');
+  assert.ok(dw1.computed.askingTotalCny > 0 && dw2.computed.askingTotalCny > 0);
+
+  // 3. #1119798: catalog $4.80 entry conflicts with explicit title "17刀款" -> stripped
+  const [catConflict] = evaluatePost('【已收17刀款】V6vps 折扣款', [{
+    pricing: { price_mode: 'unknown' },
+    servers: [{
+      label: 'V6VPS LXC',
+      spec_source: 'catalog',
+      specs: { cpu: '1C', memory: '0.5G' },
+      billing: { renew_price: 4.8, currency: 'USD', cycle: 'annual', price_source: 'catalog' },
+    }],
+  }], 'buy');
+  assert.equal(catConflict.servers[0].computed.renewPrice, null);
+  assert.equal(catConflict.servers[0].specs.cpu, null);
+
+  // 4. #1108904: decoupled display quantity works without isUnitPrice and never multiplies non-unit escrow
+  const [de4, us2] = evaluatePost('【收】netcup rs4000 g12 需要4台德国 2台美东', [
+    { title: '德国', quantity: 4, is_unit_price: false, pricing: { price_mode: 'unknown' }, servers: [{ label: 'RS4000 德国' }] },
+    { title: '美东', quantity: 2, is_unit_price: false, pricing: { price_mode: 'unknown' }, servers: [{ label: 'RS4000 美东' }] },
+  ], 'buy');
+  assert.equal(de4.computed.quantity, 4);
+  assert.equal(de4.computed.isUnitPrice, false);
+  assert.equal(us2.computed.quantity, 2);
+  assert.equal(us2.computed.isUnitPrice, false);
+
+  const [nonUnitEscrow] = evaluatePost('出两台 VPS，共总价200元，走中介', [{
+    quantity: 2,
+    is_unit_price: false,
+    escrow: { mentioned: true, fee_payer: 'buyer' },
+    pricing: { price_mode: 'total', amount: 200, currency: 'CNY' },
+    servers: [{ label: 'VPS' }],
+  }]);
+  assert.equal(nonUnitEscrow.computed.escrow.feeCny, 10);
+});
+
+test('counterexample guards: non-sale equations, explicit buyer-pays Push, labeled 成交价, multi-item catalog isolation, duration slash, and OP reply active offers', () => {
+  // P0-1: Non-sale equations (cost, disk size, deposit) must NEVER fabricate asking totals
+  const [costEq] = evaluatePost('出 VPS\n成本 100+20=120元，价格私聊', [{ pricing: { price_mode: 'unknown' }, servers: [{ label: 'VPS' }] }]);
+  assert.equal(costEq.computed.priceMode, 'unknown');
+  assert.equal(costEq.computed.askingTotalCny, null);
+
+  const [diskEq] = evaluatePost('出 VPS\n硬盘 40+20=60 GB，价格私聊', [{ pricing: { price_mode: 'unknown' }, servers: [{ label: 'VPS' }] }]);
+  assert.equal(diskEq.computed.priceMode, 'unknown');
+  assert.equal(diskEq.computed.askingTotalCny, null);
+
+  const [depEq] = evaluatePost('剩余出 VPS\n押金 10+10=20，剩余出', [{
+    pricing: { price_mode: 'residual_only' },
+    servers: [{ label: 'VPS', billing: { renew_price: 100, currency: 'CNY', cycle: 'annual', remaining_days: 100, price_source: 'post' } }],
+  }]);
+  assert.equal(depEq.computed.priceMode, 'residual_only');
+
+  // 3-term sum with an unrelated install fee ¥10 must NOT wipe a separately paid ¥20 Push fee
+  const [installVsPush] = evaluatePost('出 VPS\n剩余60，溢价30，安装费10，合计60+30+10=100元，Push费20元另付。', [{
+    pricing: { price_mode: 'residual_plus_premium', amount: 30, currency: 'CNY', stated_residual_cny: 60 },
+    extra_buyer_fee: 20,
+    extra_buyer_fee_currency: 'CNY',
+    extra_buyer_fee_type: 'push_fee',
+    push_fee_status: 'buyer_pays',
+    transfer_method: '官方Push',
+    servers: [{ label: 'VPS' }],
+  }]);
+  assert.equal(installVsPush.computed.askingTotalCny, 100);
+  assert.equal(installVsPush.computed.extraFee, 20);
+  assert.equal(installVsPush.computed.includedFeeCny, null);
+  assert.equal(installVsPush.computed.pushFeeStatus, 'buyer_pays');
+
+  // P0-2: Explicit buyer-pays Push declarations must NOT be swallowed by unrelated arithmetic coincidences
+  const [coincide1] = evaluatePost('出 VPS 100 元，买家承担 Push 费10元\n年付90，IPv4+IPv6', [{
+    pricing: { price_mode: 'total', amount: 100, currency: 'CNY' },
+    extra_buyer_fee: 10,
+    extra_buyer_fee_currency: 'CNY',
+    extra_buyer_fee_type: 'push_fee',
+    push_fee_status: 'buyer_pays',
+    transfer_method: '官方Push',
+    servers: [{ label: 'VPS', billing: { renew_price: 90, currency: 'CNY', cycle: 'annual', price_source: 'post' } }],
+  }]);
+  assert.equal(coincide1.computed.askingTotalCny, 100);
+  assert.equal(coincide1.computed.extraFee, 10);
+  assert.equal(coincide1.computed.includedFeeCny, null);
+  assert.equal(coincide1.computed.pushFeeStatus, 'buyer_pays');
+
+  const [coincide2] = evaluatePost('总价100元，买家承担Push费10元，年付365，剩90天，剩余价值90元', [{
+    pricing: { price_mode: 'total', amount: 100, currency: 'CNY', stated_residual_cny: 90 },
+    extra_buyer_fee: 10,
+    extra_buyer_fee_currency: 'CNY',
+    extra_buyer_fee_type: 'push_fee',
+    push_fee_status: 'buyer_pays',
+    transfer_method: '官方Push',
+    servers: [{ label: 'VPS', billing: { renew_price: 365, currency: 'CNY', cycle: 'annual', remaining_days: 90, price_source: 'post' } }],
+  }]);
+  assert.equal(coincide2.computed.askingTotalCny, 100);
+  assert.equal(coincide2.computed.premiumCny, 10);
+  assert.equal(coincide2.computed.extraFee, 10);
+  assert.equal(coincide2.computed.includedFeeCny, null);
+  assert.equal(coincide2.computed.pushFeeStatus, 'buyer_pays');
+
+  const [coincide2Stated] = evaluatePost('总价100元，买家承担Push费10元，剩余价值90元', [{
+    pricing: { price_mode: 'total', amount: 100, currency: 'CNY', stated_residual_cny: 90 },
+    extra_buyer_fee: 10,
+    extra_buyer_fee_currency: 'CNY',
+    extra_buyer_fee_type: 'push_fee',
+    push_fee_status: 'buyer_pays',
+    transfer_method: '官方Push',
+    servers: [{ label: 'VPS' }],
+  }]);
+  assert.equal(coincide2Stated.computed.askingTotalCny, 100);
+  assert.equal(coincide2Stated.computed.extraFee, 10);
+  assert.equal(coincide2Stated.computed.includedFeeCny, null);
+  assert.equal(coincide2Stated.computed.pushFeeStatus, 'buyer_pays');
+
+  // Contrast: explicit single-line 3-term buyer outlay equation (Push + residual + premium = total) still folds Push cleanly even with "买家出PUSH"
+  const [explicitOutlayEq] = evaluatePost('【预出】VMISS US.LA\n买家出PUSH（5CAD，约23.19元）\n剩余价值约：8.5元\n溢价：30元\n买家实付：23.19+8.5+30=61.69元', [{
+    pricing: { price_mode: 'total', amount: 61.69, currency: 'CNY', stated_residual_cny: 8.5, stated_premium: 30, stated_premium_currency: 'CNY' },
+    extra_buyer_fee: 23.19,
+    extra_buyer_fee_currency: 'CNY',
+    extra_buyer_fee_type: 'push_fee',
+    push_fee_status: 'buyer_pays',
+    transfer_method: '官方Push',
+    servers: [{ label: 'VMISS US.LA' }],
+  }]);
+  assert.equal(explicitOutlayEq.computed.askingTotalCny, 61.69);
+  assert.equal(explicitOutlayEq.computed.includedFeeCny, 23.19);
+  assert.equal(explicitOutlayEq.computed.machinePriceCny, 38.5);
+  assert.equal(explicitOutlayEq.computed.extraFee, null);
+  assert.equal(explicitOutlayEq.computed.pushFeeStatus, 'included');
+
+  // P0-3: Explicit "成交价：168元" beats trailing "年付 99 已出", and "年付 99 已出" alone never becomes ¥99 sale price
+  const [labeledSold] = evaluatePost('出 VPS 年付 99 已出\n成交价：168元', [{
+    pricing: { price_mode: 'total', amount: 168, currency: 'CNY' },
+    servers: [{ label: 'VPS', billing: { renew_price: 99, currency: 'CNY', cycle: 'annual', price_source: 'post' } }],
+  }]);
+  assert.equal(labeledSold.computed.askingTotalCny, 168);
+
+  const [renewTrail] = evaluatePost('出 VPS 年付 99 已出', [{
+    pricing: { price_mode: 'unknown' },
+    servers: [{ label: 'VPS', billing: { renew_price: 99, currency: 'CNY', cycle: 'annual', price_source: 'post' } }],
+  }]);
+  assert.equal(renewTrail.computed.askingTotalCny, null);
+
+  // P1-1: Multi-item catalog validation must NOT cross-contaminate across distinct models
+  const [catA, catB] = evaluatePost('收 A 10刀款 或 B 30刀款', [
+    { title: 'A 10刀款', pricing: { price_mode: 'unknown' }, servers: [{ label: 'A 10刀款', spec_source: 'catalog', specs: { cpu: '1C' }, billing: { renew_price: 10, currency: 'USD', cycle: 'annual', price_source: 'catalog' } }] },
+    { title: 'B 30刀款', pricing: { price_mode: 'unknown' }, servers: [{ label: 'B 30刀款', spec_source: 'catalog', specs: { cpu: '2C' }, billing: { renew_price: 30, currency: 'USD', cycle: 'annual', price_source: 'catalog' } }] },
+  ], 'buy');
+  assert.equal(catA.servers[0].computed.renewPrice, 10);
+  assert.equal(catA.servers[0].specs.cpu, '1C');
+  assert.equal(catB.servers[0].computed.renewPrice, 30);
+  assert.equal(catB.servers[0].specs.cpu, '2C');
+
+  const [candMulti] = evaluatePost('收 A 10刀款 或 B 30刀款', [{
+    is_alternatives: true,
+    pricing: { price_mode: 'unknown' },
+    servers: [
+      { label: 'A 10刀款', spec_source: 'catalog', specs: { cpu: '1C' }, billing: { renew_price: 10, currency: 'USD', cycle: 'annual', price_source: 'catalog' } },
+      { label: 'B 30刀款', spec_source: 'catalog', specs: { cpu: '2C' }, billing: { renew_price: 30, currency: 'USD', cycle: 'annual', price_source: 'catalog' } },
+    ],
+  }], 'buy');
+  assert.equal(candMulti.servers[0].computed.renewPrice, 10);
+  assert.equal(candMulti.servers[1].computed.renewPrice, 30);
+
+  // P1-2: Slash duration "20刀/30 天" must NOT be mistaken for ¥30 CNY alternative
+  const [slashDays] = evaluatePost('出 VPS，20刀/30 天', [{
+    pricing: { price_mode: 'total', amount: 20, currency: 'USD' },
+    servers: [{ label: 'VPS' }],
+  }]);
+  assert.equal(slashDays.computed.askingTotalCny, 133.84);
+
+  const [slashCny] = evaluatePost('出机 100u/700r', [{
+    pricing: { price_mode: 'total', amount: 100, currency: 'USDT' },
+    servers: [{ label: 'VPS' }],
+  }]);
+  assert.equal(slashCny.computed.askingTotalCny, 700);
+
+  // P1-3: OP reply filter drops pure upgrade diff chatter while keeping explicit active sale/repricing offers
+  const promptOut = api.buildUserPrompt({
+    title: '出 VPS',
+    bodyText: '详见回复',
+    opReplies: [
+      { floor: '2', text: '补差价60欧' },
+      { floor: '3', text: '升级后现在总价200元出' },
+      { floor: '4', text: '成本价120元出' },
+      { floor: '5', text: '已升级，现价85元' },
+    ],
+  }, '2026-12-14');
+  assert.doesNotMatch(promptOut, /补差价60欧/);
+  assert.match(promptOut, /升级后现在总价200元出/);
+  assert.match(promptOut, /成本价120元出/);
+  assert.match(promptOut, /已升级，现价85元/);
+});
+
+test('0.10.0 pre-release hardening: prefixed route/unlock tags, structured seller-claim guard, reasoning_content replay, notice filter, key masking, and modal isolation', async (t) => {
+  // P1-1: Carrier-prefixed route tags & unlock affixes normalize cleanly without dropping items or bypassing plain-backbone guard
+  const triOpt = api.normalizeStructuredSpecs({
+    route_tier: 'optimized',
+    route_tags: ['电信CN2 GIA', '联通9929', '移动CMIN2'],
+  });
+  assert.equal(triOpt.route, 'CN2 GIA / 9929 / CMIN2');
+  assert.equal(triOpt.routeTier, 'optimized');
+  assert.equal(triOpt.routeKind, 'route');
+
+  const triPlain = api.normalizeStructuredSpecs({
+    route_tier: 'optimized',
+    route_tags: ['电信163', '联通4837', '移动CMI'],
+  });
+  assert.equal(triPlain.routeTier, 'direct');
+  assert.equal(triPlain.route, '普通直连(163/4837/CMI)');
+  assert.equal(triPlain.routeKind, null);
+
+  const tri4837 = api.normalizeStructuredSpecs({ route_tags: ['三网4837'] });
+  assert.equal(tri4837.route, '三网4837');
+  assert.equal(tri4837.routeKind, 'route');
+
+  const multiUnmatched = api.normalizeStructuredSpecs({ route_tags: ['NTT', 'Cogent'] });
+  assert.equal(multiUnmatched.route, 'NTT / Cogent');
+
+  const unlockAffix = api.normalizeStructuredSpecs({ unlock_platforms: ['Netflix解锁', 'ChatGPT解锁'] });
+  assert.equal(unlockAffix.unlock, 'NF/GPT');
+
+  const unlockNeg = api.normalizeStructuredSpecs({ unlock_platforms: ['Netflix未解锁', 'ChatGPT可用'] });
+  assert.equal(unlockNeg.unlock, 'GPT · Netflix未解锁');
+
+  // P1-2: Structured ip_note="卖家称" downgrades IP & unlock even when post has a billing screenshot (imageCount: 1)
+  const claimedEv = api.evaluateTradeAnalysis(
+    {
+      trade_type: 'sell',
+      deals: [{
+        pricing: { price_mode: 'total', amount: 100, currency: 'CNY' },
+        servers: [{
+          label: 'TestVPS',
+          specs: {
+            ip_flags: ['原生IP', '家宽'],
+            ip_risk: 'low',
+            ip_note: '卖家称',
+            unlock_platforms: ['全解锁'],
+          },
+        }],
+      }],
+    },
+    '2026-12-14',
+    FX,
+    '',
+    { reportTypes: [], imageCount: 1, postText: '100出TestVPS，卖家称原生家宽全解锁' }
+  );
+  const claimedSpecs = claimedEv.deals[0].servers[0].specs;
+  assert.equal(claimedSpecs.ipClaimPrefix, '卖家称');
+  assert.equal(claimedSpecs.ipChips.some((c) => c.kind === 'good'), false);
+  assert.equal(claimedSpecs.ipChips.some((c) => c.text === '卖家称' && c.kind === 'muted'), true);
+  assert.equal(claimedSpecs.unlock, '全解锁');
+  assert.equal(claimedSpecs.unlockKind, null);
+
+  // P1-4: Assistant tool-call message preserves reasoning_content and extra_content across multi-turn tool calls
+  const tcMsg = api.buildAssistantToolCallMessage(
+    { content: '', reasoning_content: 'check specs via web_search', extra_content: { thought_signature: 'sig-1' } },
+    [{ id: 'call_1', type: 'function', function: { name: 'web_search', arguments: '{"query":"test"}' } }]
+  );
+  assert.equal(tcMsg.reasoning_content, 'check specs via web_search');
+  assert.deepEqual(tcMsg.extra_content, { thought_signature: 'sig-1' });
+  const plainTcMsg = api.buildAssistantToolCallMessage({ content: '' }, []);
+  assert.equal('reasoning_content' in plainTcMsg, false);
+
+  const sentBodies = [];
+  const fakeSecret = 'sk-test-secret-key-9876543210';
+  let callNum = 0;
+  globalThis.GM_xmlhttpRequest = (opts) => {
+    if (opts.url.endsWith('/models')) {
+      opts.onload({
+        status: 401,
+        responseText: JSON.stringify({ error: { message: `Invalid API key provided: ${fakeSecret}` } }),
+      });
+      return;
+    }
+    if (opts.url.includes('/search/')) {
+      opts.onload({
+        status: 200,
+        responseText: JSON.stringify({ results: [{ title: 'Spec', url: 'https://example.com', snippet: '2C2G' }] }),
+      });
+      return;
+    }
+    sentBodies.push(JSON.parse(opts.data));
+    callNum++;
+    if (callNum === 1) {
+      opts.onload({
+        status: 200,
+        responseText: JSON.stringify({
+          choices: [{
+            message: {
+              content: '',
+              reasoning_content: 'need web search for specs',
+              extra_content: { thought_signature: 'abc' },
+              tool_calls: [{ id: 'tc_1', type: 'function', function: { name: 'web_search', arguments: '{"query":"demo vps"}' } }],
+            },
+          }],
+        }),
+      });
+    } else {
+      opts.onload({
+        status: 200,
+        responseText: JSON.stringify({
+          choices: [{ message: { content: '{"is_trade_post":true,"trade_type":"sell","deals":[]}' } }],
+        }),
+      });
+    }
+  };
+  t.after(() => { delete globalThis.GM_xmlhttpRequest; });
+
+  // End-to-end verify P1-4 replay in second API turn
+  await api.callOpenAiCompatibleApi({
+    config: { ...api.DEFAULT_CONFIG, apiBaseUrl: 'https://relay.example.com/v1', apiKey: fakeSecret, useWebSearch: true, thinkingMode: 'low' },
+    systemPrompt: 'json',
+    userText: 'parse',
+    images: [],
+    allowWebSearch: true,
+  });
+  assert.equal(sentBodies.length, 2);
+  const replayedAssistant = sentBodies[1].messages.find((m) => m.role === 'assistant');
+  assert.equal(replayedAssistant.reasoning_content, 'need web search for specs');
+  assert.deepEqual(replayedAssistant.extra_content, { thought_signature: 'abc' });
+
+  // P2-3: fetchAvailableModels masks echoed API Key on HTTP error
+  await assert.rejects(
+    api.fetchAvailableModels({ apiBaseUrl: 'https://relay.example.com/v1', apiKey: fakeSecret }),
+    (err) => {
+      assert.doesNotMatch(err.message, new RegExp(fakeSecret));
+      assert.match(err.message, /\[已隐藏\]/);
+      return true;
+    }
+  );
+
+  // P2-1: Rule notice title filter skips moderator notices without false-positive skipping real trade posts
+  for (const realTrade of [
+    '置顶出两台搬瓦工',
+    '【置顶】剩余价值出DMIT',
+    '说明一下，降价500出DMIT',
+    '规则看清楚再来，100收台小鸡',
+  ]) {
+    assert.equal(api.isTradeRuleNoticeTitle(realTrade), false, `should NOT skip trade title: ${realTrade}`);
+  }
+  for (const notice of [
+    '【公告】交易版块新规试行',
+    '[版规] 交易区发帖规范与防骗指南',
+    '交易版块规定：禁止无明盘',
+    '中介索引与防骗指南',
+  ]) {
+    assert.equal(api.isTradeRuleNoticeTitle(notice), true, `should skip rule notice: ${notice}`);
+  }
+
+  // P3-1: DeepSeek official preset drops retired deepseek-chat / deepseek-reasoner IDs
+  assert.ok(api.PRESETS.deepseek_flash.models.includes('deepseek-flash'));
+  assert.equal(api.PRESETS.deepseek_flash.models.includes('deepseek-chat'), false);
+  assert.equal(api.PRESETS.deepseek_flash.models.includes('deepseek-reasoner'), false);
+
+  // P1-3, P2-2, P2-4 structural invariants in userscript source
+  const src = fs.readFileSync(new URL('../nodeseek-trade-ai.user.js', import.meta.url), 'utf8');
+  assert.match(src, /baseInput\.addEventListener\('input', \(\) => syncProvider\(\{ clearKey: false \}\)\)/);
+  assert.match(src, /let desiredWebSearch = Boolean\(config\.useWebSearch\)/);
+  assert.match(src, /if \(\(!hostEl \|\| state\.detachedModalOnly\) && !mount\(true\)\) \{\s*alert\('未找到主楼正文，请回到帖子第 1 页再解析'\);\s*return;\s*\}/);
+  assert.match(src, /mainSlot\.id = 'nsta-main-slot'/);
+  assert.match(src, /modalSlot\.id = 'nsta-modal-slot'/);
+  assert.match(src, /shadow\?\.getElementById\('nsta-progress-text'\)/);
+});
+
+test('100-post live CDP benchmark generalizations: buy 包中介/包中, promo credit balance guard, monthly-equivalent billing, 余额+N出, 三网4837 variants, and v6/dual-stack mutex', () => {
+  // 1. Buy posts where OP writes "包中介" / "包中" (single & multi-deal) assign fee_payer=buyer, while "要求卖家包中介" stays seller
+  for (const text of ['+1200收dmit corona\n中介交易，包中', '溢价+1200 收corona\n包中介，秒付款']) {
+    const [b] = evaluatePost(text, [{
+      pricing: { price_mode: 'residual_plus_premium', amount: 1200, currency: 'CNY' },
+      escrow: { mentioned: true, fee_payer: 'seller' },
+      servers: [{ label: 'DMIT Corona' }],
+    }], 'buy');
+    assert.equal(b.computed.escrow.payer, 'buyer', text);
+    assert.match(b.computed.escrow.label, /买家付中介/);
+  }
+  const multiBuy = api.evaluateTradeAnalysis({
+    is_trade_post: true,
+    trade_type: 'buy',
+    escrow: { mentioned: true, fee_payer: 'seller' },
+    deals: [
+      { title: 'G9.5', pricing: { price_mode: 'residual_plus_premium', amount: 800 }, servers: [{ label: 'G9.5' }] },
+      { title: 'G11', pricing: { price_mode: 'residual_plus_premium', amount: 700 }, servers: [{ label: 'G11' }] },
+    ],
+  }, '2026-12-14', FX, '', { postText: '【收800+】netcup G9.5\n【收700+】netcup G11\n包中介' });
+  assert.equal(multiBuy.deals[0].computed.escrow.payer, 'buyer');
+  assert.equal(multiBuy.deals[1].computed.escrow.payer, 'buyer');
+
+  const [sellerEscrowInBuy] = evaluatePost('+500收机器，要求卖家包中介', [{
+    pricing: { price_mode: 'residual_plus_premium', amount: 500, currency: 'CNY' },
+    escrow: { mentioned: true, fee_payer: 'seller' },
+    servers: [{ label: 'VPS' }],
+  }], 'buy');
+  assert.equal(sellerEscrowInBuy.computed.escrow.payer, 'seller');
+
+  // 2. Promo/trial credits (e.g. GCP 300 赠金) never inflate accountBalanceCny, without harming real cash balances
+  const [gcpPromo] = evaluatePost('出 几个 GCP 300 赠金\n转移结算账号\n180r/个', [{
+    account_balance: 300,
+    account_balance_currency: 'USD',
+    pricing: { price_mode: 'total', amount: 180, currency: 'CNY' },
+    servers: [{ label: 'GCP 300 赠金' }],
+  }]);
+  assert.equal(gcpPromo.computed.accountBalanceCny, null);
+  assert.equal(gcpPromo.computed.askingTotalCny, 180);
+  assert.equal(gcpPromo.computed.premiumCny, null);
+
+  // 3. Multi-month billing with monthly-equivalent figure ("季付（折合 ¥120 / 月）") scales back to full term (¥360/季)
+  const [, irvine] = evaluatePost(
+    '1. 商宽 续费 ¥148/月\n2. 家宽 续费：季付（折合 ¥120 / 月，比常规月付划算），2027-02-28 到期（剩 76 天），价格：¥299',
+    [
+      { pricing: { price_mode: 'total', amount: 145 }, servers: [{ label: '商宽', billing: { cycle: 'monthly', renew_price: 148, currency: 'CNY', price_source: 'post', expire_date: '2027-01-05' } }] },
+      { pricing: { price_mode: 'total', amount: 299 }, servers: [{ label: '家宽', billing: { cycle: 'quarterly', renew_price: 120, currency: 'CNY', price_source: 'post', expire_date: '2027-02-28' } }] },
+    ]
+  );
+  // Note: evaluatePost uses refDate '2026-12-13' (77/92 days of ¥360 = ¥301.30)
+  assert.equal(irvine.computed.renewDisplay.cycleLabel, '季付');
+  assert.equal(irvine.computed.renewDisplay.cny, 360);
+  assert.ok(Math.abs(irvine.computed.premiumCny) < 5, `expected near-par premium, got ${irvine.computed.premiumCny}`);
+
+  // 4. "余额+40R 出" on a balance/PAYG host is +¥40 premium over balance, never a ¥40 total
+  const [hytron40] = evaluatePost('出 海创，香港 老1折 机，0.43/月\n余额+40R 出 海创 老1折\n账户余额$7.5左右', [{
+    account_balance: 7.5,
+    account_balance_currency: 'USD',
+    pricing: { price_mode: 'total', amount: 40, currency: 'CNY' },
+    servers: [{ label: '海创 香港VPS', billing: { billing_model: 'payg', cycle: 'monthly', renew_price: 0.43, currency: 'USD', price_source: 'unknown' } }],
+  }]);
+  assert.equal(hytron40.computed.priceMode, 'residual_plus_premium');
+  assert.equal(hytron40.computed.premiumCny, 40);
+  assert.ok(hytron40.computed.askingTotalCny > 85);
+
+  // 5. 三网4837 variants & [仅IPv6, 双栈] mutual exclusion
+  for (const tag of ['三网4837优化', '三网 4837', '三网回程 AS4837', '三网回程 AS4837 优化']) {
+    const sp = api.normalizeStructuredSpecs({ route_tier: 'optimized', route_tags: [tag] });
+    assert.equal(sp.route, '三网4837', tag);
+    assert.equal(sp.routeTier, 'optimized', tag);
+    assert.equal(sp.routeKind, 'route', tag);
+  }
+  const [v6Mutex] = evaluatePost('出个v6vps 0.48刀', [{
+    servers: [{ label: 'V6VPS LXC', specs: { ip_flags: ['仅IPv6', '双栈'] } }],
+  }]);
+  assert.deepEqual(v6Mutex.servers[0].specs.ipFlags, ['双栈']);
+  const [v6Explicit] = evaluatePost('出 Wawo 香港纯 IPv6', [{
+    servers: [{ label: 'Wawo HK only v6', specs: { ip_flags: ['仅IPv6', '双栈'] } }],
+  }]);
+  assert.deepEqual(v6Explicit.servers[0].specs.ipFlags, ['仅IPv6']);
+});
+
+test('universal context & image-gate hardening: OP edit/reply timeline, cross-floor question context, per-host blocked image gate, foreign tier +N buy, historical purchase premium, monthly budget cap, and 组内网', async () => {
+  // 1. Timestamp standardization, edit-vs-reply ordering, and reply question summarization (#1121393 & #1128602)
+  assert.equal(api.extractStandardTimestamp('Edited 2026-12-13 18:36:29 by pwld2777'), '2026-12-13 18:36:29');
+  assert.equal(api.extractStandardTimestamp('2026-12-11T03:48:07.000Z'), '2026-12-11 11:48:07');
+  assert.ok(api.parseNodeSeekTimestampMs('Edited 2026-12-13 18:36:29 by op') > api.parseNodeSeekTimestampMs('2026-12-11 11:49:15'));
+  assert.equal(api.summarizeReplyQuestion('@george-2025 #1 发布于2026/12/11 11:48:47\n多少？？'), '多少？？');
+  assert.equal(api.summarizeReplyQuestion('月付多少啊'), '月付多少啊');
+  assert.equal(api.summarizeReplyQuestion('BD'), '');
+
+  const promptWithTimeline = api.buildUserPrompt(
+    {
+      title: '【出】Datawave HK 续费10元/月',
+      categoryText: '交易',
+      postTime: '2026-12-11 11:48:07',
+      postEditTime: '2026-12-13 18:36:29',
+      bodyText: '150包push',
+      opReplies: [
+        { floor: '3', time: '2026-12-11 11:49:15', beforeMainEdit: true, replyToFloor: '1', replyTo: '多少？？', text: '@george-2025 #1 180' },
+        { floor: '5', time: '2026-12-14 14:18:36', beforeMainEdit: false, replyToFloor: '4', replyTo: '月付多少啊', text: '@user #4 20 CAD' },
+      ],
+    },
+    '2026-12-14'
+  );
+  assert.match(promptWithTimeline, /主楼最后编辑：2026-12-13 18:36:29/);
+  assert.match(promptWithTimeline, /\[#3 2026-12-11 11:49:15 早于主楼编辑 \| 回#1问「多少？？」\] 180/);
+  assert.match(promptWithTimeline, /\[#5 2026-12-14 14:18:36 \| 回#4问「月付多少啊」\] 20 CAD/);
+
+  // 2. Per-host authorization gate: 3 images on the same blocked host only trigger 1 request instead of 3 serial popups
+  let reqCount = 0;
+  const sameHostEntries = [1, 2, 3].map((i) => ({ url: `https://unlisted.example.com/img${i}.png`, width: 800, height: 600 }));
+  const gateRes = await api.prepareImagesForLlm(sameHostEntries, api.DEFAULT_CONFIG, null, {
+    request: async () => {
+      reqCount++;
+      await new Promise((r) => setTimeout(r, 15));
+      const err = new Error('blocked');
+      err.blockedHost = 'unlisted.example.com';
+      throw err;
+    },
+  });
+  assert.equal(reqCount, 1);
+  assert.equal(gateRes.failed, 3);
+  assert.deepEqual([...gateRes.blockedHosts], ['unlisted.example.com']);
+
+  // Allowed host still fetches all images concurrently after first probe succeeds
+  let okCount = 0;
+  const okRes = await api.prepareImagesForLlm(sameHostEntries, api.DEFAULT_CONFIG, null, {
+    request: async ({ url }) => {
+      okCount++;
+      return { status: 200, response: { type: 'image/png', url } };
+    },
+    resize: async () => 'data:image/png;base64,QUJD',
+  });
+  assert.equal(okCount, 3);
+  assert.equal(okRes.images.length, 3);
+
+  // 3. Leading signed CNY buy premium (+45) wins over a mistakenly copied foreign plan tier (0.6u -> ¥4.01) (#1128518)
+  for (const currency of ['USDT', 'CNY']) {
+    const [v6Buy] = evaluatePost('[收]+45 v6vps 0.6u 月付年付都可\nrt,500m kvm那个', [{
+      pricing: { price_mode: 'total', amount: 0.6, currency },
+      servers: [{ label: 'V6VPS 500M KVM' }],
+    }], 'buy');
+    assert.equal(v6Buy.computed.priceMode, 'residual_plus_premium');
+    assert.equal(v6Buy.computed.premiumCny, 45);
+    assert.equal(v6Buy.computed.askingTotalCny, null);
+  }
+
+  // 4. Historical purchase premium ("溢价+80收的总价170出") is stripped from current sell stated_premium (#1117731)
+  const [histBuy] = evaluatePost('(出)绿云 总价¥170出\n剩 323 天，剩余价值 $22.12，约 ¥147.67，溢价+80收的总价170出', [{
+    pricing: { price_mode: 'total', amount: 170, currency: 'CNY', stated_residual_cny: 147.67, stated_premium: 80, stated_premium_currency: 'CNY' },
+    servers: [{ label: 'GreenCloud', billing: { remaining_days: 323 } }],
+  }]);
+  assert.equal(histBuy.computed.askingTotalCny, 170);
+  assert.equal(histBuy.computed.statedResidualCny, 147.67);
+  assert.equal(histBuy.computed.statedPremiumCny, null);
+
+  // Legitimate current seller stated premium ("溢价+80出，总价227.67出") remains intact
+  const [currSell] = evaluatePost('出绿云，剩余价值147.67，溢价+80出，总价227.67出', [{
+    pricing: { price_mode: 'total', amount: 227.67, currency: 'CNY', stated_residual_cny: 147.67, stated_premium: 80, stated_premium_currency: 'CNY' },
+    servers: [{ label: 'GreenCloud' }],
+  }]);
+  assert.equal(currSell.computed.statedPremiumCny, 80);
+
+  // 5. Periodic monthly budget ceiling ("月5k内，收台机器") is kept as negotiable rate cap, not a one-time ¥5000 buyout (#1128481)
+  const [mBudget] = evaluatePost('月5k内，收台机器，价格可以上浮', [{
+    pricing: { price_mode: 'total', amount: 5000, currency: 'CNY' },
+    escrow: { mentioned: true, fee_payer: 'unknown' },
+    servers: [{ label: '独服' }],
+  }], 'buy');
+  assert.equal(mBudget.computed.priceMode, 'negotiable');
+  assert.equal(mBudget.computed.askingTotalCny, null);
+  assert.equal(mBudget.computed.rawPriceText, '月5k内');
+  assert.equal(mBudget.computed.escrow.feeCny, null);
+
+  // 6. Multi-server buy with "组内网" / "组好内网" preserves bundled buy status (#1128556)
+  const [intranetBuy] = evaluatePost('收个raksmart组内网家宽的鸡\n我是想要组好的cn2+双isp那个，打包出的', [{
+    is_bundled: true,
+    is_alternatives: false,
+    servers: [{ label: 'RakSmart CN2' }, { label: 'RakSmart 双ISP' }],
+  }], 'buy');
+  assert.equal(intranetBuy.computed.isBundled, true);
+  assert.equal(intranetBuy.computed.isAlternatives, false);
+
+  // 7. Unlisted image host detection triggers foreground Tampermonkey permission flow (like custom gateway test)
+  assert.equal(api.hasUnlistedImageHosts([{ url: 'https://cdn.nodeimage.com/a.webp' }], api.DEFAULT_CONFIG), false);
+  assert.equal(api.hasUnlistedImageHosts([{ url: 'https://432199.xyz/card.svg' }], api.DEFAULT_CONFIG), true);
+  assert.equal(api.hasUnlistedImageHosts([{ url: 'https://432199.xyz/card.svg' }], { ...api.DEFAULT_CONFIG, includeImages: false }), false);
+  const src = fs.readFileSync(new URL('../nodeseek-trade-ai.user.js', import.meta.url), 'utf8');
+  assert.match(src, /id="nsta-skip-images"/);
+  assert.match(src, /未获准访问图床/);
+});
+
+test('single-counting invariants: Push fee dedup, foreign fee-inclusive outlay, standalone 40push line, balance-extended expiry dedup, copied stated_premium, mixed-currency formula, and tcpquality.org', () => {
+  // 1a. #1120522: "残值+1 刀push 出" -> 0 net premium with matching fee or explicit fee wording
+  for (const extra_buyer_fee of [1, null]) {
+    const [shandun1] = evaluatePost(extra_buyer_fee === null ? "残值+1 刀push费出" : '（已出）残值+1 刀push 出个闪盾 de 9929\n残值+1 刀push 出个闪盾 de 9929，12.29到期', [{
+      pricing: { price_mode: 'residual_plus_premium', amount: 1, currency: 'USD' },
+      extra_buyer_fee,
+      extra_buyer_fee_currency: 'USD',
+      extra_buyer_fee_type: 'push_fee',
+      push_fee_status: 'buyer_pays',
+      transfer_method: '官方Push',
+      servers: [{ label: '闪盾 DE 9929', billing: { cycle: 'monthly', renew_price: 3, currency: 'USD', expire_date: '2026-12-28', price_source: 'post' } }],
+    }]);
+    assert.equal(shandun1.computed.priceMode, 'residual_only');
+    assert.equal(shandun1.computed.premiumCny, 0);
+    assert.equal(shandun1.computed.extraFee, 1);
+    assert.match(shandun1.computed.transferDisplay, /不包Push.*\$1/);
+  }
+  // Counterexample: "剩余价值+500元 push出 DMIT" (transfer method push, NOT a ¥500 Push fee!) must keep +¥500 premium
+  const [dmitPrem500] = evaluatePost('【出】剩余价值+500元 push出 DMIT Corona', [{
+    pricing: { price_mode: 'residual_plus_premium', amount: 500, currency: 'CNY' },
+    push_fee_status: 'unknown',
+    transfer_method: '官方Push',
+    servers: [{ label: 'DMIT Corona', billing: { cycle: 'annual', renew_price: 49.9, currency: 'USD', expire_date: '2027-06-14', price_source: 'post' } }],
+  }]);
+  assert.equal(dmitPrem500.computed.priceMode, 'residual_plus_premium');
+  assert.equal(dmitPrem500.computed.premiumCny, 500);
+  assert.equal(dmitPrem500.computed.extraFee, null);
+
+  // 1b. #1128782: "需要 USD 3 push 费了，算上剩余价值一共 52 CNY 原价亏本出了" -> $3 Push fee already folded into ¥52 total outlay
+  const [ppf52] = evaluatePost('[慢出]上午刚收的 ppflight lift s3 月付 6美元\n还有 25 天到期，不出邮箱 push 的话第二次转移需要 USD 3 push 费了，算上剩余价值一共 52 CNY 原价亏本出了。', [{
+    pricing: { price_mode: 'total', amount: 52, currency: 'CNY' },
+    extra_buyer_fee: 3,
+    extra_buyer_fee_currency: 'USD',
+    extra_buyer_fee_type: 'push_fee',
+    push_fee_status: 'buyer_pays',
+    transfer_method: '官方Push',
+    servers: [{ label: 'PPFlight LIFT S3', billing: { cycle: 'monthly', renew_price: 6, currency: 'USD', remaining_days: 25, price_source: 'post' } }],
+  }]);
+  assert.equal(ppf52.computed.askingTotalCny, 52);
+  assert.ok(ppf52.computed.includedFeeCny > 19 && ppf52.computed.includedFeeCny < 21);
+  assert.equal(ppf52.computed.extraFee, null);
+  assert.equal(ppf52.computed.pushFeeStatus, 'included');
+  assert.ok(ppf52.computed.premiumCny < 0); // genuine slight loss as stated ("原价亏本出了")
+
+  // 1c. #1099177: standalone line "40push" on a sell post is ¥40 sale quote, not unpriced + ¥40 Push fee
+  const [tyyun40] = evaluatePost('【出】tyyun美国一区4C+4G+80G，准备放生\n12月5日到期，月续费20\n40push', [{
+    pricing: { price_mode: 'unknown' },
+    extra_buyer_fee: 40,
+    extra_buyer_fee_currency: 'CNY',
+    extra_buyer_fee_type: 'push_fee',
+    push_fee_status: 'buyer_pays',
+    transfer_method: '官方Push',
+    servers: [{ label: 'tyyun美国一区', billing: { cycle: 'monthly', renew_price: 20, currency: 'CNY', expire_date: '2026-12-05', price_source: 'post' } }],
+  }]);
+  assert.equal(tyyun40.computed.askingTotalCny, 40);
+  assert.equal(tyyun40.computed.extraFee, null);
+  assert.equal(tyyun40.computed.pushFeeStatus, 'unknown');
+
+  // 2. #1128810: Balance already converted into extended expire_date ("还有33.15美元算是2027/02/13到期，剩余价值：$65.23") is NOT double-counted
+  const [gomami1800] = evaluatePost('(卖家委托)溢价1400改邮出狗妈 GoMami HKG Pulse 33刀\n月付33美元，账号里还有33.15美元算是2027/02/13到期\n剩余价值：$65.23\n取整1800，买家付中介', [{
+    account_balance: 33.15,
+    account_balance_currency: 'USD',
+    pricing: { price_mode: 'total', amount: 1800, currency: 'CNY', stated_premium: 1400, stated_premium_currency: 'CNY' },
+    servers: [{ label: 'GoMami HKG Pulse', billing: { cycle: 'monthly', renew_price: 33, currency: 'USD', expire_date: '2027-02-13', price_source: 'post' } }],
+  }]);
+  assert.equal(gomami1800.computed.accountBalanceCny, null);
+  assert.ok(gomami1800.computed.premiumCny > 1350 && gomami1800.computed.premiumCny < 1380);
+
+  // Contrast (#1119520): separate balance + machine residual summing to seller's stated 200RMB is preserved!
+  const [megabox2200] = evaluatePost('【出】溢价2000+剩余价值 改邮箱出NODESEEK-MEGABOX-PRO\nAvailable Credit Balance: $4.32 USD\nRenew 2027-07-07\nAnnually: $45.68\n剩余+余额 按照 30刀算 = 200RMB\n共计 2200RMB', [{
+    account_balance: 4.32,
+    account_balance_currency: 'USD',
+    pricing: { price_mode: 'total', amount: 2200, currency: 'CNY' },
+    servers: [{ label: 'MEGABOX-PRO', billing: { cycle: 'annual', renew_price: 45.68, currency: 'USD', expire_date: '2027-07-07', price_source: 'post' } }],
+  }]);
+  assert.ok(megabox2200.computed.accountBalanceCny > 28);
+
+  // 3. #1128558: Asking total copied into stated_premium ("听说还能溢价，那就40元出吧") is cleared when residual > 1
+  const [rn40] = evaluatePost('(交易中)改邮出一台RN DC02 $18.66 USD\n听说还能溢价，那就40元出吧', [{
+    pricing: { price_mode: 'total', amount: 40, currency: 'CNY', stated_premium: 40, stated_premium_currency: 'CNY' },
+    servers: [{ label: 'RN DC02', billing: { cycle: 'annual', renew_price: 18.66, currency: 'USD', expire_date: '2027-01-15', price_source: 'post' } }],
+  }]);
+  assert.equal(rn40.computed.askingTotalCny, 40);
+  assert.equal(rn40.computed.statedPremiumCny, null);
+  assert.equal(rn40.computed.statedPremiumDiffCny, null);
+
+  // 4. #1119070: Mixed-currency additive formula ("47.98 欧元（...） × 实时汇率 + 2200 元") is preserved intact instead of truncating to ¥2200
+  const [ovhMixed] = evaluatePost('出 OVH KS-STOR\n| 售价 | 47.98 欧元（23.99 首月 + 23.99 安装费） × 实时汇率 + 2200 元 |', [{
+    pricing: { price_mode: 'total', amount: 2200, currency: 'CNY' },
+    servers: [{ label: 'OVH KS-STOR' }],
+  }]);
+  assert.equal(ovhMixed.computed.priceMode, 'negotiable');
+  assert.equal(ovhMixed.computed.askingTotalCny, null);
+  assert.match(ovhMixed.computed.rawPriceText, /47\.98\s*欧元.*2200\s*元/);
+
+  // 5. #1110063: tcpquality.org is pre-approved and its /r/<token>/svg/*.svg URLs are recognized
+  assert.equal(api.hasUnlistedImageHosts([{ url: 'https://tcpquality.org/r/de85ebb702c0/svg/ipv4.svg' }], api.DEFAULT_CONFIG), false);
+  const tqOrg = api.extractReportUrls('', ['https://tcpquality.org/r/de85ebb702c0f38be0c237c20c9a9d17']);
+  assert.equal(tqOrg.tq.length, 1);
+  assert.equal(tqOrg.tq[0].token, 'de85ebb702c0f38be0c237c20c9a9d17');
+});
+
+test('matching machine residual does not absorb a separate balance', () => {
+  const [d] = evaluatePost('总价180元，机器残值100元，另有余额50元', [{
+    pricing: { price_mode:'total', amount:180, stated_residual_cny:100 },
+    account_balance:50, account_balance_currency:'CNY',
+    servers:[{billing:{cycle:'monthly', renew_price:200, remaining_days:15, currency:'CNY', price_source:'post'}}],
+  }]);
+  assert.equal(d.computed.accountBalanceCny, 50);
+  assert.equal(d.computed.premiumCny, 30);
+});
+
+test('a transfer method cannot erase a distinct fee or premium', () => {
+  for (const amount of [3, 500]) {
+    const [d] = evaluatePost('剩余价值+500元 push出，买家另付'+amount+'美元push费', [{
+      pricing:{price_mode:'residual_plus_premium',amount:500,currency:'CNY'},
+      extra_buyer_fee:amount, extra_buyer_fee_currency:'USD', extra_buyer_fee_type:'push_fee',
+      push_fee_status:'buyer_pays', servers:[{}],
+    }]);
+    assert.equal(d.computed.premiumCny,500);
+    assert.equal(d.computed.extraFee,amount);
+    assert.equal(d.computed.extraFeeCurrency,'USD');
+  }
+});
+
+test('mixed-currency costs do not replace a current sale or match numeric prefixes', () => {
+  for (const line of ['成本 10美元+220元','10美元+2200元','原价10美元+220.5元','10美元+220元']) {
+    const [d] = evaluatePost('总价220元出\n'+line,[{pricing:{price_mode:'total',amount:220},servers:[{}]}]);
+    assert.equal(d.computed.askingTotalCny,220);
+  }
+});
+
+test('unsigned buy budgets preserve independent specs and do not match routes or premium terms', () => {
+  function bid(text,disk,label=null) {
+    return evaluatePost(text,[{pricing:{price_mode:'negotiable',raw_price_text:'接受溢价'},servers:[{label,specs:{disk}}]}],'buy')[0];
+  }
+  assert.equal(bid('100收一台年付7刀款\n接受溢价').computed.askingTotalCny,100);
+  assert.equal(bid('收 DMIT 年付36.9刀 300收').computed.askingTotalCny,300);
+  assert.equal(bid('1188元收 PO0 华东 1188',null,'PO0 华东 1188').computed.askingTotalCny,1188);
+  assert.equal(bid('收机器\n2C 6G 40收一台','40G').servers[0].specs.disk,null);
+  assert.equal(bid('40元收 2C 6G 40GB','40G').servers[0].specs.disk,'40G');
+  for (const [s,lbl] of [
+    ['9929 收一台',null],
+    ['4837收',null],
+    ['溢价 50收',null],
+    ['溢价最高 100 收',null],
+    ['剩余价值 50 收',null],
+    ['年付以内 100 收',null],
+    ['USD 50 收',null],
+    ['$ 50 收',null],
+    ['收 PO0 华东 1188 收一台，带价PM','PO0 华东 1188'],
+    ['2G收',null],
+    ['年付 50收',null],
+    ['+50收',null],
+  ]) {
+    assert.notEqual(bid(s,null,lbl).computed.priceMode,'total',s);
+  }
+});
+
+test('a residual answer alone does not offer the machine at par', () => {
+  for (const mode of ['residual_only', 'total', 'quote', 'seller_quote']) {
+    const data = {trade_type:'sell',deals:[{pricing:{price_mode:mode,amount:mode==='residual_only'?null:40,stated_residual_cny:40,raw_price_text:'¥40'},servers:[{}]}]};
+    const run = (title,replyText='¥40') => api.evaluateTradeAnalysis(data,'2026-12-14',FX,'',{postText:title+'\n'+replyText,opReplies:[{replyTo:'剩余价值多少',text:replyText}]}).deals[0].computed;
+    assert.equal(run('已出').priceMode,'unknown',mode);
+    assert.equal(run('已出').askingTotalCny,null,mode);
+    assert.equal(run('已出').rawPriceText,null,mode);
+    assert.equal(run('已出').statedResidualCny,40,mode);
+    assert.equal(run('已出','剩10天，40元').priceMode,'unknown',mode);
+    assert.equal(run('剩余价值出').priceMode,mode==='residual_only'?'residual_only':mode);
+  }
+  // Explicit sale price in main post is never erased even if equal to residual reply
+  const explicitSale = api.evaluateTradeAnalysis(
+    {trade_type:'sell',deals:[{pricing:{price_mode:'total',amount:40,stated_residual_cny:40},servers:[{}]}]},
+    '2026-12-14',FX,'',{postText:'40出小鸡\n¥40',opReplies:[{replyTo:'剩余价值多少',text:'¥40'}]}
+  ).deals[0].computed;
+  assert.equal(explicitSale.askingTotalCny,40);
+});
+
+test('sold premium marker preserves a corroborated cash sale', () => {
+  const r = api.evaluateTradeAnalysis({trade_type:'sell',deals:[{pricing:{price_mode:'residual_plus_premium',amount:20},servers:[{}]}]},'2026-12-14',FX,'',{postText:'[已+20出] 年付套餐\n之前月付 现在年付 剩余价值32 52出 包push'});
+  assert.equal(r.deals[0].computed.askingTotalCny,52);
+  assert.equal(r.deals[0].computed.statedPremiumCny,20);
+  assert.equal(r.tradeStatus,'sold');
+});
+
+test('unit price is independent of fixed quantity, duplicates require attribution', () => {
+  const item = {quantity:2,pricing:{price_mode:'total',amount:250},servers:[{}]};
+  const [a] = evaluatePost('收面板\n250/套 一套两套都可以',[item],'buy');
+  assert.equal(a.computed.priceLabel,'预算单价');
+  assert.equal(a.computed.quantity,null);
+  const [b] = evaluatePost('收两套，每套250',[item],'buy');
+  assert.equal(b.computed.quantity,2);
+  assert.ok(b.computed.isUnitPrice);
+  // Unrelated "每台" spec/renewal or cross-deal "/个" must NEVER keep isUnitPrice on a bundled or fixed-price deal
+  const [bundled] = evaluatePost('出两台机器，每台年付100元，一共300元出',[{is_bundled:true,quantity:2,is_unit_price:true,pricing:{price_mode:'total',amount:300},servers:[{},{}]}]);
+  assert.equal(bundled.computed.isUnitPrice,false);
+  assert.equal(bundled.computed.quantity,null);
+  assert.equal(bundled.computed.priceLabel,'总价');
+  const multi = evaluatePost('A机 300出；B号 50/个',[
+    {title:'A',is_unit_price:true,quantity:1,pricing:{price_mode:'total',amount:300},servers:[{label:'A'}]},
+    {title:'B',is_unit_price:true,quantity:1,pricing:{price_mode:'total',amount:50},servers:[{label:'B'}]},
+  ]);
+  assert.deepEqual(multi.map(d=>[d.computed.isUnitPrice,d.computed.priceLabel]),[[false,'总价'],[true,'单价']]);
+  for (const [text,expected] of [['收A和B，买10台',null],['收A和B，买十台',null],['收A和B，每款10台',10]]) {
+    const items = ['A','B'].map(title=>({title,quantity:10,pricing:{price_mode:'unknown'},servers:[{label:title}]}));
+    assert.deepEqual(evaluatePost(text,items,'buy').map(d=>d.computed.quantity),[expected,expected]);
+  }
+  // Shared quantity in an OP reply before a later main-post edit is still deduplicated
+  const editedShared = api.evaluateTradeAnalysis(
+    {trade_type:'buy',deals:['B','C'].map(title=>({title,quantity:10,pricing:{price_mode:'unknown'},servers:[{label:title}]}))},
+    '2026-12-14',FX,'',{postText:'收云途 B和C',opReplies:[{beforeMainEdit:true,text:'我要买10台'}]}
+  );
+  assert.deepEqual(editedShared.deals.map(d=>d.computed.quantity),[null,null]);
+  assert.deepEqual(editedShared.requirements,['共10台，分配待确认']);
+  assert.equal(evaluatePost('出可选8ID，99~188元',[{...item,quantity:8}])[0].computed.quantity,null);
+  assert.equal(evaluatePost('收首发6折机器，99~188元',[{...item,quantity:6}],'buy')[0].computed.quantity,null);
+});
+
+test('image markers follow the images actually submitted', async () => {
+  const entries=['icon.svg','one.png','two.png','three.png'].map((url,index)=>({url:'https://example.com/'+url,domIndex:index}));
+  const res = await api.prepareImagesForLlm(entries,{...api.DEFAULT_CONFIG,imageMode:'url',maxImages:2});
+  assert.deepEqual(res.imageIndices,[1,2]);
+});
+
+test('payer alone is not proof of a fee amount', () => {
+  const [d] = evaluatePost('剩余价值+500元 push出', [{
+    pricing:{price_mode:'residual_plus_premium',amount:500,currency:'CNY'},
+    push_fee_status:'buyer_pays', servers:[{}],
+  }]);
+  assert.equal(d.computed.premiumCny,500);
+  assert.equal(d.computed.extraFee,null);
+});
+
+test('an absent fee currency cannot establish a matching CNY transfer fee', () => {
+  const [d] = evaluatePost('剩余价值+125元 push出', [{
+    pricing:{price_mode:'residual_plus_premium',amount:125,currency:'CNY'},
+    extra_buyer_fee:125,extra_buyer_fee_type:'push_fee',push_fee_status:'buyer_pays',servers:[{}],
+  }]);
+  assert.equal(d.computed.premiumCny,125);
+});
+
+test('a failed image download leaves the next submitted image at position one', async () => {
+  const entries = ['missing','ok'].map((url,i)=>({url,domIndex:i+2}));
+  const res = await api.prepareImagesForLlm(entries,api.DEFAULT_CONFIG,null,{
+    request:async ({url})=>({status:url==='ok'?200:404,response:{type:'image/png'}}),
+    resize:async ()=>'data:image/png;base64,QUJD',
+  });
+  assert.equal(res.failed,1);
+  assert.deepEqual(res.imageIndices,[3]);
+});
+
+test('P0-1 regression: per-machine spec or renewal numbers and equal-amount sibling deals never multiply explicit bundle totals', () => {
+  for (const unitFlag of [false, true]) {
+    const [bundleDisk] = evaluatePost('出两台机器，每台100G硬盘，打包总价100元出，走中介', [{
+      is_bundled: true,
+      quantity: 2,
+      is_unit_price: unitFlag,
+      escrow: { mentioned: true, fee_payer: 'buyer' },
+      pricing: { price_mode: 'total', amount: 100, currency: 'CNY', explicit_total: true },
+      servers: [{ label: 'VPS 1' }, { label: 'VPS 2' }],
+    }]);
+    assert.equal(bundleDisk.computed.isUnitPrice, false);
+    assert.equal(bundleDisk.computed.quantity, null);
+    assert.equal(bundleDisk.computed.askingTotalCny, 100);
+    assert.equal(bundleDisk.computed.priceLabel, '总价');
+    assert.equal(bundleDisk.computed.escrow.feeCny, 5);
+  }
+
+  const [bundleRenew] = evaluatePost('出两台机器，每台100元/年，100元打包出', [{
+    is_bundled: true,
+    is_unit_price: false,
+    pricing: { price_mode: 'total', amount: 100, currency: 'CNY' },
+    servers: [{ label: 'VPS 1' }, { label: 'VPS 2' }],
+  }]);
+  assert.equal(bundleRenew.computed.isUnitPrice, false);
+  assert.equal(bundleRenew.computed.askingTotalCny, 100);
+
+  const sameAmtSiblings = evaluatePost('A机300出；B号300/个', [
+    { title: 'A机', is_unit_price: false, pricing: { price_mode: 'total', amount: 300, currency: 'CNY' }, servers: [{ label: 'A机' }] },
+    { title: 'B号', is_unit_price: true, pricing: { price_mode: 'total', amount: 300, currency: 'CNY' }, servers: [{ label: 'B号' }] },
+  ]);
+  assert.deepEqual(sameAmtSiblings.map(d => [d.computed.isUnitPrice, d.computed.priceLabel]), [[false, '总价'], [true, '单价']]);
+});
+
+test('P1-1 regression: residual answer guard never deletes main-post prices or matches day counts', () => {
+  for (const [mainBody, replyText, expectedPrice] of [
+    ['价格：40元，包push', '¥40', 40],
+    ['40元包push', '¥40', 40],
+    ['明盘40.00元', '¥40', 40],
+    ['价格：10元，包push', '剩10天，40元', 10],
+  ]) {
+    const r = api.evaluateTradeAnalysis(
+      {
+        trade_type: 'sell',
+        deals: [{ pricing: { price_mode: 'total', amount: expectedPrice, currency: 'CNY', stated_residual_cny: 40 }, servers: [{}] }],
+      },
+      '2026-12-14',
+      FX,
+      '',
+      {
+        postText: `出小鸡\n${mainBody}\n${replyText}`,
+        opReplies: [{ replyTo: '剩余价值多少', text: replyText }],
+      }
+    );
+    assert.equal(r.deals[0].computed.priceMode, 'total', mainBody);
+    assert.equal(r.deals[0].computed.askingTotalCny, expectedPrice, mainBody);
+  }
+});
+
+test('P1-2 regression: main-post quantity takes precedence over pre-edit replies and preserves zero-text image quantities', () => {
+  const mkDeals = (qty) => ['A', 'B'].map(title => ({
+    title,
+    quantity: qty,
+    is_unit_price: true,
+    pricing: { price_mode: 'total', amount: title === 'A' ? 70 : 80, currency: 'CNY' },
+    servers: [{ label: title }],
+  }));
+
+  // 1. Main post "一共10台" + pre-edit reply "我要买10台" must NOT double-count into [10, 10] (20 total)
+  const rSame = api.evaluateTradeAnalysis(
+    { trade_type: 'buy', deals: mkDeals(10) },
+    '2026-12-14',
+    FX,
+    '',
+    {
+      postText: '收A、B，一共10台，A 70/台，B 80/台',
+      opReplies: [{ beforeMainEdit: true, text: '我要买10台' }],
+    }
+  );
+  assert.deepEqual(rSame.deals.map(d => d.computed.quantity), [null, null]);
+  assert.deepEqual(rSame.requirements, ['共10台，分配待确认']);
+
+  // 2. Main post updated to "共5台" overrides stale pre-edit reply "我要买10台"
+  const rUpdated = api.evaluateTradeAnalysis(
+    { trade_type: 'buy', deals: mkDeals(10) },
+    '2026-12-14',
+    FX,
+    '',
+    {
+      postText: '收A、B，共5台',
+      opReplies: [{ beforeMainEdit: true, text: '我要买10台' }],
+    }
+  );
+  assert.deepEqual(rUpdated.deals.map(d => d.computed.quantity), [null, null]);
+  assert.deepEqual(rUpdated.requirements, ['共5台，分配待确认']);
+
+  // 3. Zero quantity mentions in text (e.g. extracted from screenshot table) preserves per-deal quantities
+  const rImage = api.evaluateTradeAnalysis(
+    { trade_type: 'sell', deals: mkDeals(2) },
+    '2026-12-14',
+    FX,
+    '',
+    { postText: '按图分出 A 和 B', imageCount: 1 }
+  );
+  assert.deepEqual(rImage.deals.map(d => d.computed.quantity), [2, 2]);
+});
+
+test('P1-3 regression: spec-suffixed server labels do not veto unsigned CNY bids, while Chinese/ISO foreign currencies are excluded', () => {
+  const evalBid = (postText, label, disk = null) =>
+    evaluatePost(postText, [{
+      pricing: { price_mode: 'unknown' },
+      servers: [{ label, specs: { disk } }],
+    }], 'buy')[0];
+
+  const b100 = evalBid('年付7刀 100收一台', 'VPS 100G', '100G');
+  assert.equal(b100.computed.askingTotalCny, 100);
+
+  const b40 = evalBid('收一台zouter\n2C 6G 40收一台', '2C 6G 40G', '40G');
+  assert.equal(b40.computed.askingTotalCny, 40);
+  assert.equal(b40.servers[0].specs.disk, null);
+
+  for (const fxBid of ['美元 50 收', '欧元 50 收', 'AUD 50 收', 'CA$ 50 收']) {
+    const d = evalBid(fxBid, '普通机型');
+    assert.notEqual(d.computed.priceMode, 'total', fxBid);
+  }
+});
+
+test('final boundary tightening: renewal-per-unit prefix, space-separated equal-price siblings, independent OP sale reply, >=20 qty update, and range prefix guard', () => {
+  // 1. "续费100元/台，100元打包出" never multiplies bundle total by 2
+  const [bundleRenewUnit] = evaluatePost('出两台机器，续费100元/台，100元打包出', [{
+    title: 'VPS',
+    quantity: 2,
+    is_unit_price: false,
+    is_bundled: true,
+    escrow: { mentioned: true, fee_payer: 'buyer' },
+    pricing: { price_mode: 'total', currency: 'CNY', amount: 100 },
+    servers: [{ label: 'VPS1' }, { label: 'VPS2' }],
+  }]);
+  assert.equal(bundleRenewUnit.computed.isUnitPrice, false);
+  assert.equal(bundleRenewUnit.computed.askingTotalCny, 100);
+  assert.equal(bundleRenewUnit.computed.escrow.feeCny, 5);
+
+  // 2. Space-separated equal-price sibling deals preserve per-deal unit evidence / model judgment
+  const spaceSiblings = evaluatePost('A机300出 B号300/个', [
+    { title: 'A机', is_unit_price: false, pricing: { price_mode: 'total', amount: 300, currency: 'CNY' }, servers: [{ label: 'A机' }] },
+    { title: 'B号', is_unit_price: true, pricing: { price_mode: 'total', amount: 300, currency: 'CNY' }, servers: [{ label: 'B号' }] },
+  ]);
+  assert.deepEqual(spaceSiblings.map(d => [d.computed.isUnitPrice, d.computed.priceLabel]), [[false, '总价'], [true, '单价']]);
+
+  // 3. Independent OP sale reply ("40元包push") is never deleted when another OP reply answers residual ("¥40")
+  const saleAndResReplies = api.evaluateTradeAnalysis(
+    { trade_type: 'sell', deals: [{ pricing: { price_mode: 'total', amount: 40, price_evidence: '40元包push' }, servers: [{}] }] },
+    '2026-12-14',
+    FX,
+    '',
+    {
+      postText: '出 VPS\n40元包push\n¥40',
+      opReplies: [
+        { replyTo: '多少出', text: '40元包push' },
+        { replyTo: '剩余价值多少', text: '¥40' },
+      ],
+    }
+  );
+  assert.equal(saleAndResReplies.deals[0].computed.askingTotalCny, 40);
+
+  // 4. Main post updated quantity >= 20 ("共20台") supersedes stale pre-edit reply ("我要买10台")
+  const qty20 = api.evaluateTradeAnalysis(
+    {
+      trade_type: 'buy',
+      deals: ['A', 'B'].map((t, i) => ({
+        title: t,
+        quantity: 10,
+        is_unit_price: true,
+        pricing: { price_mode: 'total', amount: i ? 80 : 70, currency: 'CNY' },
+        servers: [{ label: t }],
+      })),
+    },
+    '2026-12-14',
+    FX,
+    '',
+    { postText: '收A、B，共20台', opReplies: [{ beforeMainEdit: true, text: '我要买10台' }] }
+  );
+  assert.deepEqual(qty20.deals.map(d => d.computed.quantity), [null, null]);
+  assert.deepEqual(qty20.requirements, ['共20台，分配待确认']);
+
+  // 5. Range bid branch shares full foreign-currency and premium-modifier prefix protection
+  for (const rangeStr of ['USD 50~80 收', '溢价最高 100~200收']) {
+    const [d] = evaluatePost(rangeStr, [{ pricing: { price_mode: 'unknown' }, servers: [{ label: 'VPS' }] }], 'buy');
+    assert.equal(d.computed.askingTotalCny, null, rangeStr);
+  }
+
+  // 6. Per-unit scope ("每台总价235元" / "每台235元全包") is never intercepted by whole-order total/bundle rules
+  for (const phrase of ['每台总价235元', '每台235元全包']) {
+    const [u] = evaluatePost(`出两台，可单出，${phrase}`, [{
+      title: '同款',
+      quantity: 2,
+      is_unit_price: true,
+      escrow: { mentioned: true, fee_payer: 'buyer' },
+      pricing: { price_mode: 'total', currency: 'CNY', amount: 235, price_evidence: phrase },
+      servers: [{ label: '同款' }],
+    }]);
+    assert.equal(u.computed.isUnitPrice, true, phrase);
+    assert.equal(u.computed.quantity, 2, phrase);
+    assert.equal(u.computed.escrow.feeCny, 23.5, phrase);
+  }
+
+  // 7. Joint-sale "合售" equal to per-unit renewal is preserved as bundle total
+  const [joint] = evaluatePost('出两台同款，续费235元/台，235元合售', [{
+    title: '同款',
+    quantity: 2,
+    is_unit_price: false,
+    is_bundled: true,
+    escrow: { mentioned: true, fee_payer: 'buyer' },
+    pricing: { price_mode: 'total', currency: 'CNY', amount: 235 },
+    servers: [{ label: '同款1' }, { label: '同款2' }],
+  }]);
+  assert.equal(joint.computed.isUnitPrice, false);
+  assert.equal(joint.computed.askingTotalCny, 235);
+  assert.equal(joint.computed.escrow.feeCny, 11.75);
+});
+
+test('relative expiry year calibration anchors to content timestamp, respects explicit full years, and skips multi-deal ambiguity', () => {
+  // 1. #1129255: Dec 2026 post saying "明年12月3号过期" corrects model's 2026-12-03 to 2027-12-03
+  const r2026 = api.evaluateTradeAnalysis(
+    {
+      trade_type: 'sell',
+      deals: [{
+        pricing: { price_mode: 'total', amount: 160, currency: 'CNY' },
+        servers: [{ label: 'mhyidc DE 9929', billing: { cycle: 'annual', renew_price: 143.92, currency: 'CNY', expire_date: '2026-12-03', price_source: 'post' } }],
+      }],
+    },
+    '2026-12-14',
+    FX,
+    '',
+    {
+      postTime: '2026-12-14 19:02:50',
+      postEditTime: '2026-12-14 19:09:15',
+      mainText: '已出 首发款 mhyidc\n明年12月3号过期\n总价160',
+      postText: '已出 首发款 mhyidc\n明年12月3号过期\n总价160',
+    }
+  );
+  assert.equal(r2026.deals[0].servers[0].computed.expireDate, '2027-12-03');
+  assert.equal(r2026.deals[0].servers[0].computed.isExpired, false);
+  assert.ok(r2026.deals[0].computed.residualCny > 135);
+
+  // 2. Archived Dec 2025 post viewed in Dec 2026 keeps 2026-12-03 ("明年" relative to 2025 postTime = 2026)
+  const r2025 = api.evaluateTradeAnalysis(
+    {
+      trade_type: 'sell',
+      deals: [{
+        pricing: { price_mode: 'total', amount: 160, currency: 'CNY' },
+        servers: [{ label: 'VPS', billing: { cycle: 'annual', renew_price: 143.92, currency: 'CNY', expire_date: '2026-12-03', price_source: 'post' } }],
+      }],
+    },
+    '2026-12-14',
+    FX,
+    '',
+    {
+      postTime: '2025-12-20 10:00:00',
+      mainText: '出机器\n明年12月3号过期\n总价160',
+      postText: '出机器\n明年12月3号过期\n总价160',
+    }
+  );
+  assert.equal(r2025.deals[0].servers[0].computed.expireDate, '2026-12-03');
+
+  // 3. Cross-New-Year title edit (created 2026-12-28, edited 2027-01-02 to mark sold) does NOT push 2027-12-03 to 2028
+  const rCrossYear = api.evaluateTradeAnalysis(
+    {
+      trade_type: 'sell',
+      deals: [{
+        pricing: { price_mode: 'total', amount: 160, currency: 'CNY' },
+        servers: [{ label: 'VPS', billing: { cycle: 'annual', renew_price: 143.92, currency: 'CNY', expire_date: '2027-12-03', price_source: 'post' } }],
+      }],
+    },
+    '2027-01-02',
+    FX,
+    '',
+    {
+      postTime: '2026-12-28 20:00:00',
+      postEditTime: '2027-01-02 09:00:00',
+      mainText: '已出 机器\n明年12月3号过期\n总价160',
+      postText: '已出 机器\n明年12月3号过期\n总价160',
+    }
+  );
+  assert.equal(rCrossYear.deals[0].servers[0].computed.expireDate, '2027-12-03');
+
+  // 4. OP reply relative date uses reply's own timestamp
+  const rReply = api.evaluateTradeAnalysis(
+    {
+      trade_type: 'sell',
+      deals: [{
+        pricing: { price_mode: 'total', amount: 100, currency: 'CNY' },
+        servers: [{ label: 'VPS', billing: { cycle: 'annual', renew_price: 120, currency: 'CNY', expire_date: '2026-05-10', price_source: 'post' } }],
+      }],
+    },
+    '2027-01-03',
+    FX,
+    '',
+    {
+      postTime: '2026-12-30 12:00:00',
+      postEditTime: '2027-01-03 08:00:00',
+      mainText: '已出 100出小鸡',
+      opReplies: [{ time: '2026-12-30 12:05:00', beforeMainEdit: true, text: '明年5月10日到期' }],
+      postText: '已出 100出小鸡',
+    }
+  );
+  assert.equal(rReply.deals[0].servers[0].computed.expireDate, '2027-05-10');
+
+  // 5. Explicit 4-digit year in text always wins
+  const rExplicit = api.evaluateTradeAnalysis(
+    {
+      trade_type: 'sell',
+      deals: [{
+        pricing: { price_mode: 'total', amount: 50, currency: 'CNY' },
+        servers: [{ label: 'VPS', billing: { cycle: 'annual', renew_price: 100, currency: 'CNY', expire_date: '2026-12-03', price_source: 'post' } }],
+      }],
+    },
+    '2026-12-14',
+    FX,
+    '',
+    { postTime: '2026-12-14 10:00:00', mainText: '2026-12-03到期，明年12月3号前不续了', postText: '2026-12-03到期，明年12月3号前不续了' }
+  );
+  assert.equal(rExplicit.deals[0].servers[0].computed.expireDate, '2026-12-03');
+});
+
+test('false range upper bound is cleared only when amounts belong to split clauses, preserving legitimate ranges', () => {
+  // 1. #1123109: "剩余价值-200收618以下的" clears hallucinated amount_max: 618
+  const [falseRange] = evaluatePost('收PQS\n日本CN2 剩余价值-200收618以下的', [{
+    trade_type: 'buy',
+    pricing: { price_mode: 'residual_minus_discount', amount: 200, amount_max: 618, currency: 'CNY', price_evidence: '剩余价值-200收618以下的' },
+    servers: [{ label: '日本CN2 VPS' }],
+  }], 'buy');
+  assert.equal(falseRange.computed.premiumCny, -200);
+  assert.equal(falseRange.computed.premiumMaxCny, null);
+
+  // 2. Legitimate ranges (~ / 至 / 到 / 最低...最高) are all preserved
+  for (const expr of ['预算 100~200 收', '预算 100至200 收', '预算 100到200 收', '预算最低100，最高200']) {
+    const [ok] = evaluatePost(expr, [{
+      trade_type: 'buy',
+      pricing: { price_mode: 'total', amount: 100, amount_max: 200, currency: 'CNY', price_evidence: expr },
+      servers: [{ label: 'VPS' }],
+    }], 'buy');
+    assert.deepEqual([ok.computed.askingTotalCny, ok.computed.askingTotalMaxCny], [100, 200], expr);
+  }
+});
+
+test('Chinese "N元一个 / NCNY一个" unit pricing recognizes unit scope while excluding monthly billing and bundle totals', () => {
+  for (const phrase of ['40CNY一个', '40元一个', '¥40一个']) {
+    const [gv] = evaluatePost(`出Google Voice号码，${phrase}，批发可便宜`, [{
+      pricing: { price_mode: 'total', amount: 40, currency: 'CNY', price_evidence: phrase },
+      servers: [{ label: 'Google Voice' }],
+    }]);
+    assert.equal(gv.computed.isUnitPrice, true, phrase);
+    assert.equal(gv.computed.priceLabel, '单价', phrase);
+    assert.equal(gv.computed.quantityUnit, '个', phrase);
+  }
+
+  // Must NOT match "40元一个月" (1 month) or "续费40元一个" or "总价40元，一台"
+  for (const nonUnit of ['出小鸡，租金40元一个月，40出', '出账号，续费40元一个，打包总价40元', '总价40元，一台小鸡']) {
+    const [d] = evaluatePost(nonUnit, [{
+      pricing: { price_mode: 'total', amount: 40, currency: 'CNY' },
+      servers: [{ label: 'VPS' }],
+    }]);
+    assert.equal(d.computed.isUnitPrice, false, nonUnit);
+    assert.equal(d.computed.priceLabel, '总价', nonUnit);
+  }
+});
+
+test('transfer-method tiered quotes reconcile duplicated amounts under 1-to-1 bijection while preserving premium vs total semantics', () => {
+  // 1. #1109877: "溢价2500+剩余价值收个改邮...\n如果原邮4000收，改邮2500" corrects duplicated [2500, 2500] -> [+4000, +2500]
+  const bwg = evaluatePost(
+    '【帖在就还收】溢价2500+剩余价值收个改邮搬瓦工667有人出吗\n如果原邮4000收，改邮2500，有人愿意出吗',
+    [
+      {
+        title: '收搬瓦工667 原邮',
+        trade_type: 'buy',
+        transfer_method: '原邮',
+        requirements: ['原邮交付', '溢价2500+剩余价值'],
+        pricing: { price_mode: 'residual_plus_premium', amount: 2500, stated_premium: 2500, currency: 'CNY', raw_price_text: '原邮4000收' },
+        servers: [{ label: '搬瓦工 667' }],
+      },
+      {
+        title: '收搬瓦工667 改邮',
+        trade_type: 'buy',
+        transfer_method: '改邮',
+        requirements: ['改邮交付', '溢价2500+剩余价值'],
+        pricing: { price_mode: 'residual_plus_premium', amount: 2500, currency: 'CNY' },
+        servers: [{ label: '搬瓦工 667' }],
+      },
+    ],
+    'buy'
+  );
+  assert.deepEqual(bwg.map(d => d.computed.premiumCny), [4000, 2500]);
+  assert.ok(!bwg[0].requirements.some(r => r.includes('2500')));
+
+  // 2. Total-budget tiers keep price_mode === 'total'
+  const totTiers = evaluatePost(
+    '收台小鸡，原邮400收，改邮300收',
+    [
+      { title: '原邮', trade_type: 'buy', transfer_method: '原邮', pricing: { price_mode: 'total', amount: 300, currency: 'CNY' }, servers: [{}] },
+      { title: '改邮', trade_type: 'buy', transfer_method: '改邮', pricing: { price_mode: 'total', amount: 300, currency: 'CNY' }, servers: [{}] },
+    ],
+    'buy'
+  );
+  assert.deepEqual(totTiers.map(d => [d.computed.priceMode, d.computed.askingTotalCny]), [['total', 400], ['total', 300]]);
+
+  // 3. Already-distinct model amounts are left untouched
+  const distinct = evaluatePost(
+    '收台小鸡，原邮400收，改邮300收',
+    [
+      { title: '原邮', trade_type: 'buy', transfer_method: '原邮', pricing: { price_mode: 'total', amount: 400, currency: 'CNY' }, servers: [{}] },
+      { title: '改邮', trade_type: 'buy', transfer_method: '改邮', pricing: { price_mode: 'total', amount: 300, currency: 'CNY' }, servers: [{}] },
+    ],
+    'buy'
+  );
+  assert.deepEqual(distinct.map(d => d.computed.askingTotalCny), [400, 300]);
+});
+
+test('collapsed and history sold status labels follow per-deal trade direction (已收 / 已租 / 已出)', () => {
+  assert.equal(api.formatSoldStatusLabel('buy'), '已收');
+  assert.equal(api.formatSoldStatusLabel('rent'), '已租');
+  assert.equal(api.formatSoldStatusLabel('sell'), '已出');
+  const src = fs.readFileSync(new URL('../nodeseek-trade-ai.user.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /d\.status === 'sold' \? '\(已出\)'/);
+});
+
+test('relative dates need an expiry label, independent of purchase or transfer dates', () => {
+  const expiry = (text, expire_date = null) => {
+    const postText = '出VPS，年付120元，总价160，' + text;
+    const billing = { cycle: 'annual', renew_price: 120, currency: 'CNY', price_source: 'post', expire_date };
+    const deal = { pricing: { price_mode: 'total', amount: 160 }, servers: [{ billing }] };
+    const result = api.evaluateTradeAnalysis({ trade_type: 'sell', deals: [deal] }, '2026-12-14', FX, '',
+      { postText, mainText: postText, postTime: '2026-12-14 12:00:00' });
+    return result.deals[0].servers[0].computed.expireDate;
+  };
+  assert.equal(expiry('今年11月25日买的', '2027-11-25'), '2027-11-25');
+  assert.equal(expiry('明年3月1日开放Push'), null);
+  assert.equal(expiry('明年3月1日交付，到期时间：明年9月5日'), '2027-09-05');
+  assert.equal(expiry('到期日：后年2/29'), '2028-02-29');
+  assert.equal(expiry('明年3.1到期'), '2027-03-01');
+});
+
+function transferTiers(first, second, requirements = []) {
+  return [first, second].map((pricing, i) => ({
+    transfer_method: i ? '改邮' : '原邮', servers: [{}], requirements: i ? [] : requirements,
+    pricing: { price_mode: 'total', currency: 'CNY', ...pricing },
+  }));
+}
+
+test('transfer tiers never infer CNY from foreign, image or range quotes', () => {
+  for (const [text, first] of [
+    ['原邮100 USD，改邮80 USD', { currency: 'USD' }],
+    ['原邮100收，改邮80收', { currency: 'USD' }],
+    ['原邮100收，改邮80收', { price_source: 'image' }],
+    ['原邮100 美元，改邮80 美元', {}],
+    ['原邮100 - 150收，改邮80收', {}],
+  ]) {
+    const deals = transferTiers({ amount: 100, ...first }, { price_mode: 'unknown' });
+    const [, second] = evaluatePost('收VPS，' + text, deals, 'buy');
+    assert.equal(second.computed.askingTotalCny, null, text);
+  }
+  const [range] = evaluatePost('收VPS，原邮400 - 500收，改邮300收',
+    transferTiers({ amount: 300, amount_max: 500 }, { amount: 300 }), 'buy');
+  assert.equal(range.computed.askingTotalMaxCny, 500);
+});
+
+test('transfer price reconciliation preserves unrelated requirements with the same number', () => {
+  const requirements = ['带宽至少300Mbps', '续费300元/年', '预算300元'];
+  const [first] = evaluatePost('收VPS，原邮400收，改邮300收，带宽至少300Mbps，续费300元/年',
+    transferTiers({ amount: 300 }, { amount: 300 }, requirements), 'buy');
+  assert.equal(first.computed.askingTotalCny, 400);
+  assert.deepEqual(first.requirements, requirements.slice(0, 2));
+});
+
+test('generated price text cannot validate a range contradicted by the post', () => {
+  const pricing = { price_mode: 'residual_minus_discount', amount: 200, amount_max: 618,
+    currency: 'CNY', raw_price_text: '折价200~618', price_evidence: '200至618' };
+  const run = (text, source) => evaluatePost(text, [{
+    pricing: { ...pricing, price_source: source }, servers: [{}],
+  }], 'buy')[0].computed;
+  const single = run('剩余价值-200收618以下的', 'post');
+  assert.equal(single.premiumCny, -200);
+  assert.equal(single.premiumMaxCny, null);
+  assert.equal(single.rawPriceText, null);
+  assert.equal(run('剩余价值-200收618以下的', 'image').premiumMaxCny, -618);
+  assert.equal(run('折价200~618收，年付618', 'post').premiumMaxCny, -618);
+});
+
+test('non-numeric "预算有限" and retail "官网现价" do not disable signed-premium or sum-equation reconciliation', () => {
+  // 1. #1129534: "+200收" in title with OP reply "预算有限" restores +¥200 target premium
+  const [bero200] = evaluatePost('[收]+200收bero十周年49o剩余时长最高一年\nrt\n剩余太多两年的吃不下预算有限', [{
+    trade_type: 'buy',
+    pricing: { price_mode: 'total', amount: 200, currency: 'CNY' },
+    servers: [{ label: 'Bero Host 十周年 49o' }],
+  }], 'buy');
+  assert.equal(bero200.computed.priceMode, 'residual_plus_premium');
+  assert.equal(bero200.computed.premiumCny, 200);
+  assert.equal(bero200.computed.askingTotalCny, null);
+
+  // Reverse: explicit numeric "预算至6000" (#1118576) still blocks signedOffer from overriding total: 6000
+  const [fontana6000] = evaluatePost('【已收】：+6000 DMIT的活动鸡Fontana\n加预算至6000收一台', [{
+    trade_type: 'buy',
+    pricing: { price_mode: 'total', amount: 6000, currency: 'CNY' },
+    servers: [{ label: 'DMIT Fontana' }],
+  }], 'buy');
+  assert.equal(fontana6000.computed.priceMode, 'total');
+  assert.equal(fontana6000.computed.askingTotalCny, 6000);
+
+  // 2. #1129551: "剩余价值 57 + 30 = ¥87" with "官网现价 $13/月" preserves explicit ¥87 total
+  const [tamago87] = evaluatePost(
+    '【出】Tamago 香港 WTT NAT 1000M（ 月付 $8 / 剩余价值 57 + 30 = ¥87 / NS邮箱Push出 ）\n官网现价 $13/月 缺货\n售价公式：剩余价值 ¥57.00 + 溢价 ¥30.00 = ¥87',
+    [{
+      pricing: { price_mode: 'residual_plus_premium', amount: 30, currency: 'CNY' },
+      servers: [{ label: 'Tamago WTT NAT', billing: { cycle: 'monthly', renew_price: 8, currency: 'USD', expire_date: '2027-01-16', price_source: 'post' } }],
+    }]
+  );
+  assert.equal(tamago87.computed.priceMode, 'total');
+  assert.equal(tamago87.computed.askingTotalCny, 87);
+  assert.equal(tamago87.computed.statedPremiumCny, 30);
+});
+
+test('multi-deal signed buy "+N收" applies to buy items inside mixed exchange+buy posts', () => {
+  // #1122509: "[换/收机] +100 JCloud High 01 换 Ryzen 01\n或者+330r收Ryzen 01"
+  const deals = evaluatePost('[换/收机] +100 JCloud High 01 换 Ryzen 01\n或者+330r收Ryzen 01', [
+    {
+      title: 'JCloud High 01 换 Ryzen 01',
+      trade_type: 'exchange',
+      pricing: { price_mode: 'residual_plus_premium', amount: 100, currency: 'CNY' },
+      servers: [{ label: 'JCloud High 01' }],
+    },
+    {
+      title: '+330r 收 Ryzen 01',
+      trade_type: 'buy',
+      pricing: { price_mode: 'total', amount: 330, currency: 'CNY' },
+      servers: [{ label: 'Ryzen 01' }],
+    },
+  ], 'exchange');
+  assert.equal(deals[0].computed.premiumCny, 100);
+  assert.equal(deals[1].computed.priceMode, 'residual_plus_premium');
+  assert.equal(deals[1].computed.premiumCny, 330);
+  assert.equal(deals[1].computed.askingTotalCny, null);
+});
+
+test('joint total "共N元" without trailing 出 restores total while ignoring cost/renewal totals', () => {
+  // #1122379: "[已出]+230出JCLOUD KVM HIGH 01\n12月24日到期，共242元，官方push"
+  const [jcloud242] = evaluatePost('[已出]+230出JCLOUD KVM HIGH 01\n12月24日到期，共242元，官方push', [{
+    pricing: { price_mode: 'residual_plus_premium', amount: 230, currency: 'CNY' },
+    servers: [{ label: 'JCLOUD KVM HIGH 01' }],
+  }]);
+  assert.equal(jcloud242.computed.priceMode, 'total');
+  assert.equal(jcloud242.computed.askingTotalCny, 242);
+  assert.equal(jcloud242.computed.statedPremiumCny, 230);
+
+  // Reverse: "原价共300元" or "续费共100元" never triggers jointTotal
+  const [costOnly] = evaluatePost('出小鸡\n两年续费共100元，带价来', [{
+    pricing: { price_mode: 'unknown' },
+    servers: [{ label: 'VPS' }],
+  }]);
+  assert.equal(costOnly.computed.askingTotalCny, null);
+});
+
+test('same-sentence "剩余价值 + push费，N块" folds Push fee into total outlay across multi-item posts', () => {
+  // #1122200: "1、ppflight lite s2，月付5.5刀（可转年付49刀），还剩12天，剩余价值2刀+3刀push费，34块。"
+  const deals = evaluatePost(
+    '[已出]摸完了，出🐔\n1、ppflight lite s2，月付5.5刀（可转年付49刀），还剩12天，剩余价值2刀+3刀push费，34块。\n2、shandun三网优化，21收的原价出。',
+    [
+      {
+        title: 'ppflight lite s2',
+        status: 'sold',
+        pricing: { price_mode: 'total', amount: 34, currency: 'CNY' },
+        extra_buyer_fee: 3,
+        extra_buyer_fee_currency: 'USD',
+        extra_buyer_fee_type: 'push_fee',
+        push_fee_status: 'buyer_pays',
+        transfer_method: '官方Push',
+        servers: [{ label: 'ppflight lite s2', billing: { cycle: 'monthly', renew_price: 5.5, currency: 'USD', remaining_days: 12, price_source: 'post' } }],
+      },
+      {
+        title: 'shandun三网优化',
+        status: 'sold',
+        pricing: { price_mode: 'total', amount: 21, currency: 'CNY' },
+        servers: [{ label: 'shandun' }],
+      },
+    ]
+  );
+  assert.equal(deals[0].computed.askingTotalCny, 34);
+  assert.ok(deals[0].computed.includedFeeCny > 19 && deals[0].computed.includedFeeCny < 21);
+  assert.equal(deals[0].computed.extraFee, null);
+  assert.equal(deals[0].computed.pushFeeStatus, 'included');
+});
+
+test('leading "已租" title marker sets sold completion status and preserves "已租" badge label', () => {
+  // #1122822: "已租 收台RFC HK BF或者39.9"
+  const r = api.evaluateTradeAnalysis(
+    {
+      trade_type: 'buy',
+      trade_status: 'active',
+      deals: [
+        { title: '收 RFC HK BF', trade_type: 'buy', status: 'active', pricing: { price_mode: 'residual_plus_premium', amount: 20, currency: 'CNY' }, servers: [{}] },
+        { title: '收 39.9 套餐', trade_type: 'buy', status: 'active', pricing: { price_mode: 'residual_plus_premium', amount: 350, currency: 'CNY' }, servers: [{}] },
+      ],
+    },
+    '2026-12-14',
+    FX,
+    '',
+    { postText: '已租 收台RFC HK BF或者39.9\nBF +20收\n39.9 +350收' }
+  );
+  assert.equal(r.tradeStatus, 'sold');
+  assert.equal(r.soldStatusLabel, '已租');
+});
+
+test('relative month expiry ("下个月D号到期" / "本月D日到期") resolves from content timestamp and requires expiry label', () => {
+  const resolveExp = (line, postTime = '2026-12-14 21:23:45') => {
+    const postText = '[出] ByteVirt\n' + line;
+    const r = api.evaluateTradeAnalysis(
+      {
+        trade_type: 'sell',
+        deals: [{
+          pricing: { price_mode: 'total', amount: 30, currency: 'CNY' },
+          servers: [{ label: 'ByteVirt', billing: { cycle: 'monthly', renew_price: 4, currency: 'USD', expire_date: null, price_source: 'post' } }],
+        }],
+      },
+      '2026-12-14',
+      FX,
+      '',
+      { postTime, mainText: postText, postText }
+    );
+    return r.deals[0].servers[0].computed.expireDate;
+  };
+  assert.equal(resolveExp('下个月13号到期'), '2027-01-13');
+  assert.equal(resolveExp('下月5日过期', '2026-05-20 10:00:00'), '2026-06-05');
+  assert.equal(resolveExp('本月28号到期'), '2026-12-28');
+  assert.equal(resolveExp('下个月13号开放Push'), null);
+});
+
+test('verb-less "共N元" sums of balance, renewal, or fees never upgrade unpriced posts to sale totals', () => {
+  for (const line of [
+    '账户余额共300元，带价来',
+    '两台机器每年续费100元，一共200元，带价来',
+    '已交了两年的费用，共300元，售价私聊',
+    '账户里有余额和赠金，合计90元，带价来',
+    '中介费和过户费合计50元，带价来',
+  ]) {
+    const [d] = evaluatePost('出VPS\n' + line, [{
+      trade_type: 'sell',
+      pricing: { price_mode: 'unknown', amount: null, currency: 'CNY' },
+      servers: [{ label: 'VPS' }],
+    }]);
+    assert.equal(d.computed.priceMode, 'unknown', line);
+    assert.equal(d.computed.askingTotalCny, null, line);
+  }
+});
+
+test('explicit "另付...push费" takes strict precedence over arithmetic fee-inclusion coincidences', () => {
+  for (const [line, fee, cur] of [
+    ['A 剩余价值100元+溢价20元，120元，另付20元push费。', 20, 'CNY'],
+    ['A 剩余价值100元+20元，120元，另付push费20元。', 20, 'CNY'],
+    ['A 剩余价值100元+20元，120元，另付3刀push费。', 3, 'USD'],
+    ['A 剩余价值100元+溢价20元，120元，push费20元自理。', 20, 'CNY'],
+  ]) {
+    const deals = evaluatePost(`出两台\n${line}\nB 50出`, [
+      {
+        title: 'A',
+        pricing: { price_mode: 'total', amount: 120, currency: 'CNY', stated_residual_cny: 100 },
+        extra_buyer_fee: fee,
+        extra_buyer_fee_currency: cur,
+        extra_buyer_fee_type: 'push_fee',
+        push_fee_status: 'buyer_pays',
+        servers: [{ label: 'A' }],
+      },
+      {
+        title: 'B',
+        pricing: { price_mode: 'total', amount: 50, currency: 'CNY' },
+        servers: [{ label: 'B' }],
+      },
+    ]);
+    assert.equal(deals[0].computed.askingTotalCny, 120, line);
+    assert.equal(deals[0].computed.includedFeeCny, null, line);
+    assert.equal(deals[0].computed.extraFee, fee, line);
+  }
+});
+
+test('mixed exchange+buy posts never bleed exchange "+N换" onto same-amount buy budgets, and budget caps protect totals', () => {
+  for (const txt of [
+    '+100 换B，另收C，出价100元',
+    'A +100元换B，另收C，100元以内',
+    'A +100元换B，另收C，价格100元',
+  ]) {
+    const deals = evaluatePost(txt, [
+      { trade_type: 'exchange', pricing: { price_mode: 'residual_plus_premium', amount: 100, currency: 'CNY' }, servers: [{ label: 'A' }] },
+      { trade_type: 'buy', pricing: { price_mode: 'total', amount: 100, currency: 'CNY' }, servers: [{ label: 'C' }] },
+    ], 'exchange');
+    assert.equal(deals[0].computed.priceMode, 'residual_plus_premium', txt);
+    assert.equal(deals[1].computed.priceMode, 'total', txt);
+    assert.equal(deals[1].computed.askingTotalCny, 100, txt);
+  }
+
+  for (const capLine of ['预算最多200元，含剩余价值', '预算不超过200元，含剩余价值', '预算200元，含剩余价值']) {
+    const [d] = evaluatePost(`+200收台VPS\n${capLine}`, [{
+      trade_type: 'buy',
+      pricing: { price_mode: 'total', amount: 200, currency: 'CNY' },
+      servers: [{ label: 'VPS' }],
+    }], 'buy');
+    assert.equal(d.computed.priceMode, 'total', capLine);
+    assert.equal(d.computed.askingTotalCny, 200, capLine);
+  }
+});
+
+test('relative month expiry corrects wrong model month when day-of-month matches', () => {
+  for (const wrongExp of ['2026-12-13', '2027-02-13', null]) {
+    const r = api.evaluateTradeAnalysis(
+      {
+        trade_type: 'sell',
+        deals: [{
+          pricing: { price_mode: 'total', amount: 50, currency: 'CNY' },
+          servers: [{ label: 'VPS', billing: { cycle: 'monthly', renew_price: 50, currency: 'CNY', expire_date: wrongExp, price_source: 'post' } }],
+        }],
+      },
+      '2026-12-14',
+      FX,
+      '',
+      { postTime: '2026-12-14 21:23:45', mainText: '出VPS\n下个月13号到期', postText: '出VPS\n下个月13号到期' }
+    );
+    assert.equal(r.deals[0].servers[0].computed.expireDate, '2027-01-13', String(wrongExp));
+  }
+});
+
+test('Push fee inclusion is isolated from escrow self-pay, sibling-item Push fees, and negated "不用另付"', () => {
+  for (const [lineA, lineB] of [
+    ['A 剩余价值100元+20元push费，120元，中介费自理。', 'B 50出'],
+    ['A 剩余价值100元+20元push费，120元，不包中介费。', 'B 50出'],
+    ['A 剩余价值100元+20元push费，120元。', 'B 50出，另付10元push费'],
+    ['A 剩余价值100元+20元push费，120元，不用另付push费。', 'B 50出'],
+  ]) {
+    const deals = evaluatePost(`出两台\n${lineA}\n${lineB}`, [
+      {
+        title: 'A',
+        pricing: { price_mode: 'total', amount: 120, currency: 'CNY', stated_residual_cny: 100 },
+        extra_buyer_fee: 20,
+        extra_buyer_fee_currency: 'CNY',
+        extra_buyer_fee_type: 'push_fee',
+        push_fee_status: 'buyer_pays',
+        transfer_method: '官方Push',
+        servers: [{ label: 'A' }],
+      },
+      {
+        title: 'B',
+        pricing: { price_mode: 'total', amount: 50, currency: 'CNY' },
+        servers: [{ label: 'B' }],
+      },
+    ]);
+    assert.equal(deals[0].computed.includedFeeCny, 20, lineA);
+    assert.equal(deals[0].computed.extraFee, null, lineA);
+  }
+});
+
+test('negated residual phrases ("不含剩余价值" / "不包残值") do not lock a "+N收" premium into a buyout total', () => {
+  for (const neg of ['不含剩余价值，剩余另算', '不包残值']) {
+    const [d] = evaluatePost(`+200收台VPS\n${neg}`, [{
+      trade_type: 'buy',
+      pricing: { price_mode: 'total', amount: 200, currency: 'CNY' },
+      servers: [{ label: 'VPS' }],
+    }], 'buy');
+    assert.equal(d.computed.priceMode, 'residual_plus_premium', neg);
+    assert.equal(d.computed.premiumCny, 200, neg);
+  }
+  const [inc] = evaluatePost('+200收台VPS\n含剩余价值', [{
+    trade_type: 'buy',
+    pricing: { price_mode: 'total', amount: 200, currency: 'CNY' },
+    servers: [{ label: 'VPS' }],
+  }], 'buy');
+  assert.equal(inc.computed.priceMode, 'total');
+  assert.equal(inc.computed.askingTotalCny, 200);
+});
+
+test('cross-comma balance or historical renewal sums on the same line do not overwrite a "+N出" premium', () => {
+  for (const line of ['账户余额200元，赠金50元，合计250元', '去年续费两次，一共300元', '账户余额共300元']) {
+    const [d] = evaluatePost(`溢价30出VPS\n${line}`, [{
+      pricing: { price_mode: 'residual_plus_premium', amount: 30, currency: 'CNY' },
+      servers: [{ label: 'VPS' }],
+    }]);
+    assert.equal(d.computed.priceMode, 'residual_plus_premium', line);
+    assert.equal(d.computed.premiumCny, 30, line);
+  }
+  for (const okLine of [
+    '残值100元，共130元',
+    '12月24号到期，共130元，包push',
+    '年付100元，残值80元，溢价30元，共110元',
+    '月付100元，12月24号到期，共130元，包push',
+    '年付100元。残值80元，溢价30元，共110元',
+  ]) {
+    const [d] = evaluatePost(`溢价30出VPS\n${okLine}`, [{
+      pricing: { price_mode: 'residual_plus_premium', amount: 30, currency: 'CNY' },
+      servers: [{ label: 'VPS' }],
+    }]);
+    assert.equal(d.computed.priceMode, 'total', okLine);
+    assert.ok(d.computed.askingTotalCny >= 110, okLine);
+  }
+});
+
+test('final seal:不包含/未包含 negation substring and equal-amount sibling Push fee isolation', () => {
+  for (const neg of ['不包含剩余价值', '未包含残值']) {
+    const [d] = evaluatePost(`+200收台VPS\n${neg}`, [{
+      trade_type: 'buy',
+      pricing: { price_mode: 'total', amount: 200, currency: 'CNY' },
+      servers: [{ label: 'VPS' }],
+    }], 'buy');
+    assert.equal(d.computed.priceMode, 'residual_plus_premium', neg);
+    assert.equal(d.computed.premiumCny, 200, neg);
+  }
+
+  for (const lineB of ['B 120元出，另付20元push费', 'B 120元出，push费自理']) {
+    const deals = evaluatePost(`出两台\nA 剩余价值100元+20元push费，120元。\n${lineB}`, [
+      {
+        pricing: { price_mode: 'total', amount: 120, currency: 'CNY', stated_residual_cny: 100 },
+        extra_buyer_fee: 20,
+        extra_buyer_fee_currency: 'CNY',
+        extra_buyer_fee_type: 'push_fee',
+        push_fee_status: 'buyer_pays',
+        transfer_method: '官方Push',
+        servers: [{ label: 'A' }],
+      },
+      {
+        pricing: { price_mode: 'total', amount: 120, currency: 'CNY', stated_residual_cny: 100 },
+        extra_buyer_fee: 20,
+        extra_buyer_fee_currency: 'CNY',
+        extra_buyer_fee_type: 'push_fee',
+        push_fee_status: 'buyer_pays',
+        transfer_method: '官方Push',
+        servers: [{ label: 'B' }],
+      },
+    ]);
+    assert.equal(deals[0].computed.includedFeeCny, 20, lineB);
+    assert.equal(deals[0].computed.extraFee, null, lineB);
+    assert.equal(deals[1].computed.includedFeeCny, null, lineB);
+    assert.equal(deals[1].computed.extraFee, 20, lineB);
+  }
+});
+
+test('Step1 Pillar 1: explicit cash total priority ("总金额/总共/转让成交价"), date-vs-days circuit breaker, edit-time buy total, and echoed residual-balance dedup', () => {
+  // 1. #1119950: "总金额144元（44元剩余+100溢价）" with contradictory 9d vs 2027-12-19 (370d) halts bogus ¥1,900 estimate
+  const ganbeiRes = api.evaluateTradeAnalysis(
+    {
+      trade_type: 'sell',
+      deals: [{
+        escrow: { mentioned: true, fee_payer: 'buyer' },
+        pricing: { price_mode: 'residual_plus_premium', amount: 100, currency: 'CNY', stated_residual_cny: 44 },
+        servers: [{ label: '干杯云 148月付', billing: { cycle: 'monthly', renew_price: 148, currency: 'CNY', expire_date: '2027-12-19', remaining_days: 9, price_source: 'post' } }],
+      }],
+    },
+    '2026-12-14',
+    FX,
+    '',
+    { postText: '【已出】+100 出干杯云 特价版148月付\n续费价格：148 CNY/月付\n剩余天数：9天（2027-12-19 到期）\n剩余价值：44元\n总金额144元（44元剩余+100溢价）' }
+  );
+  const [ganbei144] = ganbeiRes.deals;
+  assert.equal(ganbei144.computed.priceMode, 'total');
+  assert.equal(ganbei144.computed.askingTotalCny, 144);
+  assert.equal(ganbei144.computed.machineResidualCny, null);
+  assert.equal(ganbei144.computed.statedResidualCny, 44);
+  assert.equal(ganbei144.computed.escrow.feeCny, 7.2);
+  assert.ok(ganbeiRes.pitfalls.some(p => /到期/.test(p)));
+
+  // 2. #1116054 & #1109288: "转让成交价 ¥217.07" and "总共263" override title "+N出" dynamic proration
+  const [dart217] = evaluatePost('217出 Dartnode\n+50 push转移出。\n转让成交价\t¥ 217.07', [{
+    pricing: { price_mode: 'residual_plus_premium', amount: 50, currency: 'CNY' },
+    servers: [{ label: 'Dartnode', billing: { cycle: 'annual', renew_price: 24.99, currency: 'USD', expire_date: '2027-12-01', price_source: 'post' } }],
+  }]);
+  assert.equal(dart217.computed.askingTotalCny, 217.07);
+
+  const [vmiss263] = evaluatePost('US.LA.TRI.Basic，剩余价值加130出包PUSH\n|总共263，push 需要30天', [{
+    pricing: { price_mode: 'residual_plus_premium', amount: 130, currency: 'CNY' },
+    servers: [{ label: 'Vmiss', billing: { cycle: 'annual', renew_price: 45, currency: 'CAD', expire_date: '2027-07-23', price_source: 'post' } }],
+  }]);
+  assert.equal(vmiss263.computed.askingTotalCny, 263);
+
+  // 3. #1089456: Edited buy title "总价1800 收ovh..." overrides stale pre-edit reply "总价1500"
+  const ovh1800 = api.evaluateTradeAnalysis(
+    {
+      trade_type: 'buy',
+      deals: [{ trade_type: 'buy', pricing: { price_mode: 'total', amount: 1500, currency: 'CNY' }, servers: [{ label: 'OVH KS-LE-6' }] }],
+    },
+    '2026-12-14',
+    FX,
+    '',
+    {
+      postText: '总价1800 收ovh ie ks-le-6 2*1.92T Nvme rbx/gra\n如题，诚心收法国区',
+      opReplies: [{ beforeMainEdit: true, text: '总价1500 收ovh ie ks-le-6 2*1.92T Nvme rbx/gra' }],
+    }
+  );
+  assert.equal(ovh1800.deals[0].computed.askingTotalCny, 1800);
+
+  // 4. #1118551: Stated residual 41.88 echoed into account_balance without any balance wording is cleared (with or without stated_residual_cny)
+  for (const statedRes of [41.88, null]) {
+    const [lightlayer] = evaluatePost('「交易中」+50出台lightlayer sjc 4.9\n剩余价值约41.88元', [{
+      account_balance: 41.88,
+      account_balance_currency: 'CNY',
+      pricing: { price_mode: 'total', amount: 91, currency: 'CNY', stated_residual_cny: statedRes, stated_premium: 50 },
+      servers: [{ label: 'LightLayer' }],
+    }]);
+    assert.equal(lightlayer.computed.accountBalanceCny, null);
+  }
+});
+
+test('Step1 Pillar 2: foreign included Push fee ("56R包3刀push费用"), 3-term included Push conservation, split Push fee, and escrow-extraFee dedup', () => {
+  // 1. #1129614: "56R包3刀push费用" converts $3 Push fee (~¥20.06) instead of deducting ¥3 CNY
+  const [ppf56] = evaluatePost('【已出】ppf glide s1 4.5$/月\n剩余7天，56R包3刀push费用', [{
+    pricing: { price_mode: 'total', amount: 56, currency: 'CNY', included_fee_cny: 3 },
+    push_fee_status: 'included',
+    transfer_method: '官方Push',
+    servers: [{ label: 'PPFlight Glide S1', billing: { cycle: 'monthly', renew_price: 4.5, currency: 'USD', remaining_days: 7, price_source: 'post' } }],
+  }]);
+  assert.equal(ppf56.computed.askingTotalCny, 56);
+  assert.ok(ppf56.computed.includedFeeCny > 19 && ppf56.computed.includedFeeCny < 21);
+  assert.ok(ppf56.computed.machinePriceCny > 35 && ppf56.computed.machinePriceCny < 37);
+
+  // 2. #1129664: "明盘 246 包 push（剩余 226.5 + 溢价 10 + 10r push费）" deducts ¥10 Push fee before computing net premium
+  const [isvoro246] = evaluatePost('【已出】246包push 出 isvoro USLA Pro Mini 年付249款\n明盘 246 包 push（剩余 226.5 + 溢价 10 + 10r push费）', [{
+    pricing: { price_mode: 'total', amount: 246, currency: 'CNY', stated_premium: 10 },
+    extra_buyer_fee: 10,
+    extra_buyer_fee_currency: 'CNY',
+    extra_buyer_fee_type: 'push_fee',
+    push_fee_status: 'included',
+    transfer_method: '官方Push',
+    servers: [{ label: 'isvoro USLA Pro Mini', billing: { cycle: 'annual', renew_price: 249, currency: 'CNY', expire_date: '2027-11-10', price_source: 'post' } }],
+  }]);
+  assert.equal(isvoro246.computed.includedFeeCny, 10);
+  assert.equal(isvoro246.computed.machinePriceCny, 236);
+  assert.ok(isvoro246.computed.premiumCny > 9.5 && isvoro246.computed.premiumCny < 11.5);
+
+  // 3. #1120281: "剩余价值+push费（1刀）平分" renders "费用平摊" without charging full $1 buyer Push fee
+  const [shandunSplit] = evaluatePost('【已出】 push出闪盾shandun 9929 GTT 3刀款\n剩余价值+push费（1刀）平分', [{
+    pricing: { price_mode: 'negotiable', raw_price_text: '剩余价值+push费（1刀）平分' },
+    extra_buyer_fee: 1,
+    extra_buyer_fee_currency: 'USD',
+    extra_buyer_fee_type: 'push_fee',
+    push_fee_status: 'buyer_pays',
+    transfer_method: '官方Push',
+    servers: [{ label: 'shandun 9929 GTT' }],
+  }]);
+  assert.equal(shandunSplit.computed.pushFeeStatus, 'split');
+  assert.equal(shandunSplit.computed.extraFee, null);
+  assert.match(shandunSplit.computed.transferDisplay, /费用平摊/);
+
+  // 4. #1117834: Escrow fee echoed into extra_buyer_fee ("other") is deduplicated
+  const [dupEscrow] = evaluatePost('出机器，总价266，买家付中介13.30', [{
+    escrow: { mentioned: true, fee_payer: 'buyer' },
+    extra_buyer_fee: 13.3,
+    extra_buyer_fee_currency: 'CNY',
+    extra_buyer_fee_type: 'other',
+    pricing: { price_mode: 'total', amount: 266, currency: 'CNY' },
+    servers: [{ label: 'VPS' }],
+  }]);
+  assert.equal(dupEscrow.computed.escrow.feeCny, 13.3);
+  assert.equal(dupEscrow.computed.extraChargeDisplay, null);
+});
+
+test('Step1 Pillar 3: "--/–" ranges, stated_premium-only ranges, body "+N收", shared "+N收 A或B", per-deal "+N出", "N+剩余出", and HKD renewal-only', () => {
+  // 1. #1120038 ("接受溢价200--600") & #1115940 (stated_premium: 100 on "溢价50-100") & #1111902 ("【收】加40-80")
+  const [jp200_600] = evaluatePost('【收】接受溢价\n接受溢价200--600', [{
+    trade_type: 'buy',
+    pricing: { price_mode: 'residual_plus_premium', amount: 200, currency: 'CNY' },
+    servers: [{ label: 'JP VPS' }],
+  }], 'buy');
+  assert.deepEqual([jp200_600.computed.premiumCny, jp200_600.computed.premiumMaxCny], [200, 600]);
+
+  const multiPrem = evaluatePost('收hostdzire\n印度荷兰溢价50-100，SFO lax溢价150左右', [
+    { trade_type: 'buy', pricing: { price_mode: 'residual_plus_premium', amount: null, stated_premium: 100, currency: 'CNY' }, servers: [{ label: '印度/荷兰' }] },
+    { trade_type: 'buy', pricing: { price_mode: 'residual_plus_premium', amount: 150, currency: 'CNY' }, servers: [{ label: 'SFO/LAX' }] },
+  ], 'buy');
+  assert.deepEqual([multiPrem[0].computed.premiumCny, multiPrem[0].computed.premiumMaxCny], [50, 100]);
+
+  const [add40_80] = evaluatePost('【收】加40-80 NovixLink cogent 活动款年付\n直接私信带价来', [{
+    trade_type: 'buy',
+    pricing: { price_mode: 'negotiable', raw_price_text: '直接私信带价来' },
+    servers: [{ label: 'NovixLink' }],
+  }], 'buy');
+  assert.deepEqual([add40_80.computed.premiumCny, add40_80.computed.premiumMaxCny], [40, 80]);
+
+  // 2. #1117542: Body "+400收..." when title has no price
+  const [hd400] = evaluatePost('参考下上一个成交记录收48刀的hostdzire印度咖喱机\n+400收48刀的印度咖喱机 带原油', [{
+    trade_type: 'buy',
+    pricing: { price_mode: 'total', amount: 400, currency: 'CNY' },
+    servers: [{ label: 'HostDzire 48刀' }],
+  }], 'buy');
+  assert.equal(hd400.computed.priceMode, 'residual_plus_premium');
+  assert.equal(hd400.computed.premiumCny, 400);
+
+  // 3. #1129484: Shared "+200 收 A 或者 B" across split deals
+  const jcloudShared = evaluatePost('【收】+200 收JCloud ECO 01或者HIGH 01', [
+    { trade_type: 'buy', pricing: { price_mode: 'residual_plus_premium', amount: 200, currency: 'CNY' }, servers: [{ label: 'JCloud ECO 01' }] },
+    { trade_type: 'buy', pricing: { price_mode: 'total', amount: 200, currency: 'CNY' }, servers: [{ label: 'JCloud HIGH 01' }] },
+  ], 'buy');
+  assert.deepEqual(jcloudShared.map(d => d.computed.priceMode), ['residual_plus_premium', 'residual_plus_premium']);
+
+  // 4. #1119859: Mixed flat totals + "+1500出" in multi-sell (and mixed sell+buy) post
+  const dmit4 = evaluatePost('预出一号双机 megabox pro + the dc9 plan, 2200+950\n另外 +1500出 corona\n顺便收一个 dc9 plan 自己用', [
+    { trade_type: 'sell', pricing: { price_mode: 'total', amount: 2200, currency: 'CNY' }, servers: [{ label: 'megabox pro' }] },
+    { trade_type: 'sell', pricing: { price_mode: 'total', amount: 950, currency: 'CNY' }, servers: [{ label: 'the dc9 plan' }] },
+    { trade_type: 'sell', pricing: { price_mode: 'total', amount: 1500, currency: 'CNY' }, servers: [{ label: 'corona' }] },
+    { trade_type: 'buy', pricing: { price_mode: 'negotiable', raw_price_text: '收一个 dc9 plan 自己用' }, servers: [{ label: 'dc9 plan' }] },
+  ]);
+  assert.deepEqual(dmit4.map(d => d.computed.priceMode), ['total', 'total', 'residual_plus_premium', 'negotiable']);
+
+  // 5. #1129584: Reverse "40+剩余出"
+  const [zouter40] = evaluatePost('「出🐔」 40+剩余出 zouter JP BGP Global Plus', [{
+    pricing: { price_mode: 'unknown' },
+    servers: [{ label: 'zouter JP' }],
+  }]);
+  assert.equal(zouter40.computed.priceMode, 'residual_plus_premium');
+  assert.equal(zouter40.computed.premiumCny, 40);
+
+  // 6. #1119293: "280HKD/年" without bid is suppressed by isRenewalOnly
+  const [poyun] = evaluatePost('[已收]破云/艾云 洛杉矶 CN2GIA 800G 280HKD/年\n现在重新收个280HK年付的', [{
+    trade_type: 'buy',
+    pricing: { price_mode: 'total', amount: 280, currency: 'HKD' },
+    servers: [{ label: '破云', billing: { cycle: 'annual', renew_price: 280, currency: 'HKD', price_source: 'post' } }],
+  }], 'buy');
+  assert.equal(poyun.computed.askingTotalCny, null);
+});
+
+test('Step1 Pillar 4: vendor anti-pollution (RakSmart vs RackNerd), leading closed titles ("不收了/不出/暂停出"), and "push和中介我出"', () => {
+  // 1. #1117330 & #1114504: RakSmart in post is never replaced by hallucinated RackNerd
+  const [rak] = evaluatePost('【已出】总价30出 raksmart isp 2.07', [{
+    pricing: { price_mode: 'total', amount: 30, currency: 'CNY' },
+    servers: [{ label: 'RackNerd ISP 2.07', provider: 'RackNerd' }],
+  }]);
+  assert.equal(rak.servers[0].provider, 'RakSmart');
+  assert.equal(rak.servers[0].label, 'RakSmart ISP 2.07');
+
+  // Alias BWH <-> 搬瓦工 is preserved without clobbering
+  const [bwh] = evaluatePost('出 BWH DC6 一台，总价500', [{
+    pricing: { price_mode: 'total', amount: 500, currency: 'CNY' },
+    servers: [{ label: '搬瓦工 DC6', provider: '搬瓦工' }],
+  }]);
+  assert.equal(bwh.servers[0].label, '搬瓦工 DC6');
+
+  // 2. #1113677 / #1098671 / #1116054: Leading closed/paused title markers
+  for (const title of ['不收了wawo年付17.5 onlyv6机 带价来', '不出 MK 沪港 IXP', '暂停出 Dartnode 休斯敦']) {
+    const r = api.evaluateTradeAnalysis(
+      { trade_type: 'sell', trade_status: 'active', deals: [{ pricing: { price_mode: 'unknown' }, servers: [{}] }] },
+      '2026-12-14',
+      FX,
+      '',
+      { postText: title }
+    );
+    assert.equal(r.tradeStatus, 'closed', title);
+  }
+  // Must NOT close "不出邮箱，走Push"
+  const rNotEmail = api.evaluateTradeAnalysis(
+    { trade_type: 'sell', trade_status: 'active', deals: [{ pricing: { price_mode: 'total', amount: 50 }, servers: [{}] }] },
+    '2026-12-14',
+    FX,
+    '',
+    { postText: '不出邮箱 50出小鸡' }
+  );
+  assert.equal(rNotEmail.tradeStatus, 'active');
+
+  // 3. #1119759: "带价来，push和中介我出" on a buy post assigns buyer as escrow payer (never "卖家包中介")
+  const [akileBuy] = evaluatePost('【已收】Akile 台湾HINET\n带价来，push和中介我出。', [{
+    trade_type: 'buy',
+    escrow: { mentioned: true, fee_payer: 'seller' },
+    pricing: { price_mode: 'residual_plus_premium', amount: 15, currency: 'CNY' },
+    servers: [{ label: 'Akile' }],
+  }], 'buy');
+  assert.equal(akileBuy.computed.escrow.payer, 'buyer');
+});
+
+test('a calendar year before Push is not a competing quote', () => {
+  const item = amount => ({ pricing: { price_mode: 'total', amount }, servers: [{label:'VPS'}] });
+  assert.equal(evaluatePost('【已出】185出 VPS\n到期时间 Oct 29, 2027 PUSH出', [item(185)])[0].computed.askingTotalCny, 185);
+  assert.equal(evaluatePost('2027元 Push出 VPS', [item(2027)])[0].computed.askingTotalCny, 2027);
+  assert.equal(evaluatePost('2028 Push出 VPS', [{pricing:{price_mode:'unknown'}}])[0].computed.askingTotalCny, 2028);
+});
+
+test('day numbers and account identifiers are not stock counts', () => {
+  const unit = {pricing:{price_mode:'total',amount:400}, is_unit_price:true, quantity:14, escrow:{mentioned:true}};
+  for (const quantity of [14, null]) {
+    const [d] = evaluatePost('收14号晚或者15号早上到期的账号，400/个', [{...unit, quantity}], 'buy');
+    assert.equal(d.computed.quantity, null);
+    assert.equal(d.computed.isUnitPrice, true);
+    assert.notEqual(d.computed.escrow?.feeCny, 280);
+  }
+  const [real] = evaluatePost('14号收3个，400/号', [{...unit, quantity:3}], 'buy');
+  assert.equal(real.computed.quantity, 3);
+  assert.equal(real.computed.isUnitPrice, true);
+});
+
+test('ordinal groups keep real per-item quotes without multiplying day numbers', () => {
+  const ds = [2,4,5].map(n=>({title:n+'号',pricing:{price_mode:'total',amount:700},quantity:n}));
+  const cards=evaluatePost('700一个，2号1个 4号2个 5号4个',ds);
+  assert.deepEqual(cards.map(d => d.computed.quantity), [null, 2, 4]);
+  assert.ok(cards.every(d=>d.computed.isUnitPrice));
+});
+
+test('per-currency rates cannot produce balance discounts or escrow totals', () => {
+  const items = [0.07,0.05].map((amount,i)=>({title:'额度'+i, account_balance:2300, account_balance_currency:'USD',
+    pricing:{price_mode:'total',amount}, escrow:{mentioned:true}}));
+  const ds = evaluatePost('额度0：0.07R/刀，有2300刀\n额度1：0.05元/U，有2300U',items);
+  for (const [i,d] of ds.entries()) {
+    assert.equal(d.computed.askingTotalCny,null);
+    assert.equal(d.computed.premiumCny,null);
+    assert.match(d.computed.rawPriceText, i ? /0\.05元\/U/ : /0\.07R\/刀/);
+    assert.ok(!d.computed.escrow?.feeCny);
+  }
+});
+
+test('exchange terms preserve original units and leave explicit fixed totals alone', () => {
+  const item = amount => ({pricing:{price_mode:'total',amount}});
+  for (const [text,amount,term] of [['6.7收22u',6.7,'6.7收22u'],['1:7出礼品卡，各种额度都有，20刀卖140',140,'1:7']]) {
+    const [d]=evaluatePost(text,[item(amount)],text.includes('收')?'buy':'sell');
+    assert.equal(d.computed.askingTotalCny,null);
+    assert.ok(d.computed.rawPriceText.includes(term));
+  }
+  for (const text of ['出20刀礼品卡，汇率1:7，总价140元','14:30交付，140出','6.7收一台VPS','6.7收22U年付的主机']) {
+    const n=text.startsWith('6.7')?6.7:140;
+    assert.equal(evaluatePost(text,[item(n)])[0].computed.askingTotalCny,n);
+  }
+});
+
+test('group subscriptions use the seat price without machine residual calculations', () => {
+  const [d]=evaluatePost('拼车25元/月，下月7日到期',[{pricing:{price_mode:'total',amount:25},
+    servers:[{billing:{cycle:'monthly',renew_price:25,remaining_days:23,price_source:'post'}}]}],'group_buy');
+  assert.equal(d.computed.askingTotalCny,25);
+  assert.equal(d.computed.residualCny,null);
+  assert.equal(d.computed.premiumCny,null);
+});
+
+test('closed tags must be complete and bracketed', () => {
+  for (const [title,expected] of [['（无了）出售','closed'],['【无】出售','closed'],['【无手续费】出售','active'],['无门槛出售','active']]) {
+    assert.equal(api.evaluateTradeAnalysis({trade_type:'sell',trade_status:'active',deals:[{pricing:{price_mode:'unknown'}}]},
+      '2026-12-13',FX,'',{postText:title}).tradeStatus,expected);
+  }
+});
+
+test('a standalone euro tier in the title can invalidate conflicting catalog data', () => {
+  const catalog = () => ({servers:[{label:'Cloud 9.90o',plan_name:'9.9 EUR',spec_source:'catalog',specs:{cpu:'6C'},
+    billing:{price_source:'catalog',currency:'EUR',cycle:'monthly',renew_price:9.9}}]});
+  const [d]=evaluatePost('630出 Cloud 69o\n官方Push',[catalog()]);
+  assert.equal(d.computed.renewDisplay,null);
+  assert.ok(!d.servers[0].specs.cpu);
+  assert.equal(d.servers[0].label, 'Cloud 69o');
+  assert.equal(d.servers[0].planName, '69o');
+  assert.ok(evaluatePost('69元出 Cloud 9.9o',[catalog()])[0].computed.renewDisplay);
+});
+
+test('matching amounts in different deals do not broadcast a currency rate', () => {
+  const [rate, fixed] = evaluatePost('A 5元/刀，B 5元出', ['A 5元/刀', 'B 5元出'].map(price_evidence => ({
+    pricing: { price_mode: 'total', amount: 5, price_evidence },
+  })));
+  assert.equal(rate.computed.askingTotalCny, null);
+  assert.equal(fixed.computed.askingTotalCny, 5);
+});
+
+test('noncash points never turn into cash discounts, even if the screenshot has more precision', () => {
+  const item = { account_balance: 2755.47, account_balance_currency: 'USD', pricing: { price_mode: 'total', amount: 150 } };
+  for (const unit of ['点数', '积分', 'CU', 'credits', 'tokens']) {
+    const [d] = evaluatePost('150出订阅，2755' + unit, [item]);
+    assert.equal(d.computed.accountBalanceCny, null, unit);
+    assert.equal(d.computed.premiumCny, null);
+    assert.equal(d.computed.askingTotalCny, 150);
+  }
+  const [cash] = evaluatePost('150出，剩余80积分，另有账户余额$20', [{ ...item, account_balance: 20 }]);
+  assert.equal(cash.computed.accountBalanceCny, 133.84);
+});
+
+test('selling currency at a quoted rate does not price the entire balance as a single unit', () => {
+  for (const [text, balance, amount] of [['出U 200U 6.66', 200, 6.66], ['6.7出账户余额还剩70u多点，打包6.6', 70, 6.6]]) {
+    const item = { account_balance: balance, account_balance_currency: 'USDT', pricing: { price_mode: 'total', amount } };
+    const [d] = evaluatePost(text, [item]);
+    assert.equal(d.computed.askingTotalCny, null);
+    assert.equal(d.computed.premiumCny, null);
+    assert.ok(d.computed.rawPriceText.includes(String(amount)));
+    const [fixed] = evaluatePost(text + '，总价450元', [{ ...item, pricing: { price_mode: 'total', amount: 450 } }]);
+    assert.equal(fixed.computed.askingTotalCny, 450);
+  }
+});
+
+test('service capacity and approximate stock do not multiply quotes or escrow', () => {
+  for (const [text, quantity] of [['100接5单', 5], ['100元，限两人', 2], ['100一个，就两三个', 3], ['找渠道需要几十个', 30]]) {
+    const [d] = evaluatePost(text, [{ quantity, is_unit_price: true, escrow: { mentioned: true }, pricing: { price_mode: 'total', amount: 100 } }]);
+    assert.equal(d.computed.quantity, null, text);
+    assert.equal(d.computed.escrow.feeCny, 5);
+  }
+  const [real] = evaluatePost('100元/台，收3台', [{quantity: 3, pricing: {price_mode: 'total', amount: 100}, escrow: {mentioned: true}}], 'buy');
+  assert.equal(real.computed.escrow.feeCny, 15);
+});
+
+test('explicit completion in a title supersedes stale trading states without closing partial sales', () => {
+  for (const [title, expected] of [['【已出】25出主机','sold'], ['[有了]收邀请码','sold'], ['已找到 求服务','sold'],
+    ['[出完了] 余额','sold'], ['(没了)6.7出余额','closed'], ['有了预算收机','trading'], ['已出一台还剩两台','trading']]) {
+    const ev = api.evaluateTradeAnalysis({trade_type: 'sell', trade_status: 'trading', deals: [{status: 'trading', pricing: {price_mode: 'unknown'}}]},
+      '2026-12-15', FX, '', {postText: title + '\n交易中'});
+    assert.equal(ev.tradeStatus, expected, title);
+    assert.equal(ev.deals[0].status, expected, title);
+  }
+});
+
+test('a quoted U amount overrides a wrong model currency and is never stock', () => {
+  const [d] = evaluatePost('6.7出余额还剩70u多点，打包6.6', [{
+    quantity: 70, account_balance: 70, account_balance_currency: 'USD',
+    pricing: { price_mode: 'total', amount: 6.6 },
+  }]);
+  assert.equal(d.computed.premiumCny, null);
+  assert.equal(d.computed.accountBalanceCurrency, 'USDT');
+  assert.equal(d.computed.quantity, null);
 });

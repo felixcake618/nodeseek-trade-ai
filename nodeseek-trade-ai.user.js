@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Nodeseek交易助手
 // @namespace    https://github.com/nodeseek-trade-ai
-// @version      0.10.2
+// @version      0.11.0
 // @description  按需分析 NodeSeek 交易帖正文、截图、楼主回复和测评报告，在帖内展示报价、续费、剩余价值、溢折价及过户条件。需自备 AI API Key。
 // @homepageURL  https://github.com/felixcake618/nodeseek-trade-ai
 // @supportURL   https://github.com/felixcake618/nodeseek-trade-ai/issues
@@ -699,6 +699,100 @@
     return queries.slice(0, 3);
   }
 
+  const CATALOG_REGIONS = [
+    ['lax', /\b(?:la|lax|los angeles)\b|洛杉矶/i],
+    ['hkg', /\b(?:hk|hkg|hong kong)\b|香港/i],
+    ['tyo', /\b(?:tyo|tky|tokyo)\b|东京/i],
+    ['osa', /\b(?:osa|kix|osaka)\b|大阪/i],
+    ['sgp', /\b(?:sg|sgp|sin|singapore)\b|新加坡/i],
+    ['fra', /\b(?:fra|frankfurt)\b|法兰克福/i],
+    ['sjc', /\b(?:sjc|san jose)\b|圣何塞/i],
+    ['sea', /\b(?:sea|seattle)\b|西雅图/i],
+  ];
+
+  function catalogRegions(text) {
+    const regions = CATALOG_REGIONS.filter(([, re]) => re.test(text)).map(([key]) => key);
+    // JP alone identifies a country, not necessarily Tokyo.
+    if (/\b(?:jp|jpn|japan)\b|日本/i.test(text) && !regions.some(r => r === 'tyo' || r === 'osa')) regions.push('jp');
+    return regions;
+  }
+
+  function catalogRates(text) {
+    const rates = [];
+    for (const m of text.matchAll(/(?<![\d.])(?:(半年付|年付|月付|季付|(?<!手)续费)[ \t]*[:：]?[ \t]*)?((?:CA|HK|US)\$|[¥￥$€])?[ \t]*(\d+(?:\.\d+)?)[ \t]*(刀|美元|欧元?|元|USD|EUR|CAD|CNY|RMB|o(?![a-z]))?[ \t]*(?:\/[ \t]*(半年|[年月季ym])|(半年付|年付|月付|季付|款|套餐))?/gi)) {
+      const unit = m[2] || m[4];
+      if (!unit || !(m[1] || m[5] || m[6] || /^o$/i.test(unit))) continue;
+      rates.push({ amount: Number(m[3]), currency: normalizeCurrency(/^o$/i.test(unit) ? 'EUR' : unit),
+        cycle: normalizeCycle(m[5] || m[6] || m[1]) });
+    }
+    return rates;
+  }
+
+  // Score only the small candidate set returned by the existing queries. Never pad weak matches.
+  function rankCatalogRecords(title, bodyText, records) {
+    const text = [title, bodyText].join('\n').replace(/~~[\s\S]*?~~|https?:\/\/\S+/g, ' ').toLowerCase();
+    const vendors = new Set(detectMentionedVendors(text).map(canonicalVendorKey));
+    const ranked = [];
+    const seen = new Set();
+    const words = s => s.match(/[a-z0-9]+|[\u4e00-\u9fff]+/g) || [];
+    const contexts = new Map();
+    for (const rec of records) {
+      const vendor = canonicalVendorKey(rec?.vendor);
+      const model = String(rec?.model || '').toLowerCase().trim();
+      if (!vendor || !model || (vendors.size && !vendors.has(vendor))) continue;
+      if (!contexts.has(vendor)) {
+        const scope = vendors.size > 1 ? text.split(/[\n;；]/).filter(line => {
+          const keys = new Set(detectMentionedVendors(line).map(canonicalVendorKey));
+          return keys.size === 1 && keys.has(vendor);
+        }).join('\n') : text;
+        contexts.set(vendor, {
+          scope, tokens: words(scope), regions: catalogRegions(scope), prices: catalogRates(scope),
+          models: (scope.match(/\b[a-z][a-z0-9]*(?:[.][a-z0-9]+){2,}\b/g) || []).map(words),
+        });
+      }
+      const { scope, tokens, regions, prices, models } = contexts.get(vendor);
+      const parts = words(model);
+      if (!parts.length || !scope.trim()) continue;
+      const named = vendors.has(vendor) || tokens.includes(vendor) || (/[\u4e00-\u9fff]/.test(vendor) && scope.includes(vendor));
+      const exact = (' ' + tokens.join(' ') + ' ').includes(' ' + parts.join(' ') + ' ') && model.length >= 3;
+      if (!named && !(exact && parts.length >= 3)) continue;
+      const distinctive = parts.filter(t => t.length >= 3 && !/^(?:\d+|an\d+|as\d+|lax|hkg|tyo|tky|sgp|fra|sjc|sea|vps|kvm|ssd|lxc|nvme|bgp|annual|standard|\d+[cgmt]b?)$/.test(t));
+      const matched = distinctive.filter(t => tokens.includes(t)).length;
+      // A shared chassis or region code cannot override an explicit product code.
+      if (!exact && models.some(code => code[0] === parts[0] && code.length >= parts.length)) continue;
+      const families = ['pro', 'eb', 't1', 'tri', 'iij', '9929', 'cmin2'];
+      const target = families.filter(t => tokens.includes(t));
+      if (target.length && !exact && families.some(t => parts.includes(t)) && !target.some(t => parts.includes(t))) continue;
+      const locations = catalogRegions(model);
+      const sameRegion = locations.some(r => regions.includes(r) ||
+        (r === 'jp' && regions.some(k => ['tyo', 'osa'].includes(k))) || (regions.includes('jp') && ['tyo', 'osa'].includes(r)));
+      if (regions.length && locations.length && !sameRegion) continue;
+      const currency = rec.currency && normalizeCurrency(rec.currency);
+      const rates = prices.filter(r => r.currency === currency);
+      // An approximate RMB conversion is not evidence against a named foreign plan.
+      if (currency && prices.length && !rates.length && !(exact && parts.length >= 3 &&
+          prices.every(r => r.currency === 'CNY') && /(?:折合|折算|约合?|大概)\s*[¥￥]?\s*\d/.test(scope))) continue;
+      const price = Number(rec.renewalAmount);
+      const cycle = normalizeCycle(rec.renewalCycle);
+      const rateMatch = price > 0 && rates.some(r => (r.cycle === 'unknown' || cycle === 'unknown' || r.cycle === cycle) &&
+        Math.abs(r.amount - price) <= Math.max(price, r.amount) * 0.2);
+      if (price > 0 && rates.length && !rateMatch) continue;
+      const cycleRates = rates.length ? rates : prices;
+      if (cycle !== 'unknown' && cycleRates.length && cycleRates.every(r => r.cycle !== 'unknown' && r.cycle !== cycle)) continue;
+      const hardware = [rec.cpu, rec.memory, rec.disk].filter(v => v && /^\d+[cgmt]b?$/i.test(v) &&
+        new RegExp('(?<![\\d.])' + v + '(?![a-z])', 'i').test(scope)).length;
+      const familyOnly = matched === 1 && parts.includes('pro') && tokens.includes('pro');
+      const modelMatch = (exact && (parts.length >= 2 || matched)) || (matched && (!familyOnly || sameRegion || rateMatch));
+      if (!modelMatch && !(sameRegion && (rateMatch || hardware >= 2)) && !(rateMatch && hardware)) continue;
+      const key = [vendor, model, cycle, price, rec.currency, rec.cpu, rec.memory, rec.disk, rec.bandwidth, rec.traffic].join('|');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const score = (exact ? 100 : 0) + Math.min(matched, 4) * 20 + (sameRegion ? 10 : 0) + (rateMatch ? 5 : 0) + hardware;
+      ranked.push({ rec, score });
+    }
+    return ranked.sort((a, b) => b.score - a.score).slice(0, 4).map(item => item.rec);
+  }
+
   function validApiUrl(value) {
     try {
       const url = new URL(value);
@@ -929,6 +1023,122 @@
 
   const OPTIMIZED_ROUTE_TAGS = new Set(['CN2 GIA', 'CN2', '9929', 'CMIN2', '三网4837', '软银', 'IIJ', 'IEPL', 'IPLC', '三网优化']);
   const PLAIN_BACKBONE_TAGS = new Set(['163', '4837', 'CMI']);
+
+  // Advertised network classes, keyed by vendor and family (sources in README).
+  const ROUTE_FAMILIES = {
+    dmit: [
+      ['含 CN2 GIA', ['lax an4 pro', 'lax an5 pro', 'hkg as3 pro', 'tyo as3 pro', 'lax pro', 'hkg pro', 'tyo pro']],
+      ['Eyeball 对华优化', ['lax an4 eb', 'lax an5 eb', 'hkg as3 eb', 'lax eb', 'hkg eb']],
+      ['Tier 1 国际线路', ['lax an4 t1', 'lax an5 t1', 'hkg as3 t1', 'tyo as3 t1', 'lax t1', 'hkg t1', 'tyo t1']],
+    ],
+    vmiss: [
+      ['三网优化', ['lax tri', 'tyo tri', 'vmiss tri']],
+      ['IIJ', ['tyo iij', 'osa iij', 'vmiss iij']],
+      ['优化 BGP', ['cn hkg bgp', 'jp tyo bgp']],
+      ['国际线路', ['cn hkg intl', 'kr sel intl']],
+      ['9929', ['us lax 9929']],
+      ['CMIN2', ['us lax cmin2']],
+      ['CN2 GIA', ['us lax cn2 gia', 'us lax cn2gia']],
+    ],
+    hostdare: [
+      ['CN2 GIA', ['cssd', 'ckvm']],
+      ['软银', ['jssd']],
+    ],
+    bwh: [['CN2 GIA', ['cn2 gia', 'cn2gia']]],
+  };
+
+  function advertisedRoute(text) {
+    const vendors = new Set(detectMentionedVendors(text).map(canonicalVendorKey));
+    if (vendors.size !== 1 || /已换线路|改线|取消优化|非优化/.test(text)) return null;
+    const rules = ROUTE_FAMILIES[[...vendors][0]];
+    if (!rules) return null;
+    const normalized = text.toLowerCase().replace(/洛杉矶|\bla\b/g, ' lax ').replace(/香港|\bhk\b/g, ' hkg ')
+      .replace(/东京|\btky\b/g, ' tyo ').replace(/大阪/g, ' osa ').replace(/\b(cssd|ckvm|jssd)\d+\b/g, '$1')
+      .replace(/[^a-z0-9]+/g, ' ').trim();
+    const matches = rules.filter(([, prefixes]) => prefixes.some(prefix => (' ' + normalized + ' ').includes(' ' + prefix + ' ')));
+    return matches.length === 1 ? matches[0][0] : null;
+  }
+
+  // Retain only canonical path signals in the card cache, never the full report.
+  const ROUTE_SIGNALS = [
+    [/\b(?:cn2|ctg)[ -]*gia\b/i, 'CN2 GIA'], [/\bcn2\b/i, 'CN2'],
+    [/\b(?:as)?9929\b|\bcuii\b/i, '9929'], [/\b(?:cmin2|as58807)\b/i, 'CMIN2'],
+    [/\b(?:as)?4837\b/i, '4837'], [/\b(?:cmi|as58453)\b/i, 'CMI'],
+    [/\b(?:as4134|chinanet)\b|(?:电信[^\n]{0,30}?\b|(?:骨干|线路|[\[(（/])\s*)163\b(?!\.\d|\.com|ms)|\b163\s+\d+(?:\.\d+)?ms\b/i, '163'],
+    [/软银|\b(?:softbank|bbtec)\b/i, '软银'], [/\biij\b/i, 'IIJ'],
+    [/\biepl\b/i, 'IEPL'], [/\biplc\b/i, 'IPLC'], [/三网(?:优化|精品|4837)/, '三网优化'],
+    [/绕路|绕美|绕欧|绕日|绕港|绕新/, '绕路'],
+  ];
+
+  function routeSignals(text) {
+    return ROUTE_SIGNALS.filter(([re]) => re.test(text)).map(([, tag]) => tag);
+  }
+
+  function reportRouteEvidence(reports) {
+    const paths = [];
+    for (const { type, text, url } of reports) {
+      if (!['NQ', 'TQ'].includes(type)) continue;
+      if (url && !(type === 'TQ' ? /^https?:\/\/(?:www\.)?tcpquality\.(?:org|ibsgss\.uk)\/r\//i
+        : /^https?:\/\/(?:www\.)?nodequality\.(?:com|org)\/r\//i).test(url)) continue;
+      const sections = String(text).match(/(?:三网概览|回程|去程|路由|traceroute|(?:电信|联通|移动)\s*(?:线路|[→:：]))[^#]{0,600}/gi) || [];
+      const usable = sections.filter(s => !/失败|不支持|暂无|未检测|超时|未知|无数据|无结果|卖家称|非\s*(?:cn2|9929)/i.test(s));
+      const tags = routeSignals(usable.join('\n'));
+      if (tags.length) paths.push(tags);
+    }
+    return paths;
+  }
+
+  function resolveRouteEvidence(server, postText, sources, single, buying) {
+    const sp = server.specs;
+    const scope = single ? postText : '';
+    const official = single ? advertisedRoute(scope) : null;
+    if (!sp.route && official && !buying && !sources?.routeEvidence?.length &&
+        routeSignals(scope).every(tag => routeSignals(official).includes(tag))) {
+      sp.route = official;
+      sp.routeSource = 'official';
+      sp.routeKind = null;
+      return;
+    }
+    if (!sp.route) return;
+    const tags = routeSignals(sp.route);
+    const supports = evidence => tags.length && tags.every(tag => evidence.includes(tag));
+    // Verify one report at a time. A topology inference cannot certify itself.
+    const paths = sources?.routeEvidence || [];
+    const carriers = tags.filter(t => t !== '绕路');
+    const overlaps = paths.some(path => carriers.some(t => path.includes(t)));
+    const measured = single && !buying && sp.routeSource === 'report' && carriers.length && paths.find(path =>
+      carriers.filter(t => !PLAIN_BACKBONE_TAGS.has(t)).every(t => path.includes(t)) &&
+      (carriers.every(t => path.includes(t)) || carriers.filter(t => PLAIN_BACKBONE_TAGS.has(t) && path.includes(t)).length >= 2));
+    if (measured) {
+      sp.routeSource = 'report';
+      // Keep unverified carriers and inferred detours outside the measured label.
+      if (!supports(measured)) {
+        sp.measuredRoute = carriers.filter(t => measured.includes(t)).join('/');
+      }
+    } else if (buying) {
+      sp.routeSource = 'requirement';
+    } else if (official && (sp.route === official || supports(routeSignals(official))) && !sp.route.includes('·')) {
+      sp.route = official;
+      sp.routeSource = 'official';
+    } else if (single && (supports(routeSignals(scope)) || (scope && scope.includes(sp.route)))) {
+      sp.routeSource = 'post';
+    } else if (single && sources?.routeEvidence && !sources.imageCount && !sources.searched &&
+        !sources.catalogRoutes?.some(supports) && !overlaps && !hasRouteHint(scope)) {
+      sp.route = null;
+      sp.routeSource = null;
+    } else {
+      sp.routeSource = 'reference';
+    }
+    if (sp.routeSource !== 'report' && sp.routeKind === 'route') sp.routeKind = null;
+  }
+
+  function routeDisplay(sp) {
+    if (!sp.route) return null;
+    const label = { report: '实测', official: '官方', post: '卖家称', reference: '参考' }[sp.routeSource];
+    const text = sp.route.replace(/(?:[（(·]\s*)?(?:实测|官方|卖家称|自称|参考)[：:·\s）)]*/g, '').trim();
+    if (sp.measuredRoute) return text + ' · 实测仅 ' + sp.measuredRoute;
+    return text && label ? text + ' · ' + label : text;
+  }
 
   const IP_FLAG_RULES = [
     [/^(?:仅ipv6|ipv6[\s_-]*only|纯ipv6|无ipv4)$/i, '仅IPv6'],
@@ -1474,6 +1684,7 @@
       traffic: cleanOptionalStr(raw.traffic),
       route,
       routeTier,
+      routeSource: raw.route_source,
       routeKind: routeTier === 'optimized' ? 'route' : routeTier === 'detour' ? 'warn' : (routeTier === 'direct' ? null : getSpecHighlightKind('线路', route)),
       ipFlags,
       ipRisk,
@@ -1624,15 +1835,31 @@
    * Estimate how many core hardware/network spec dimensions are already stated in post text,
    * so we only prompt/enable web_search when specs are genuinely missing.
    */
-  function countExplicitSpecHints(title = '', bodyText = '') {
+  function countHardwareHints(title = '', bodyText = '') {
     const text = `${title || ''}\n${(bodyText || '').slice(0, 1200)}`;
     let hits = 0;
-    if (/\b\d+\s*(?:[cChH核]|vcpu)\b|xeon|epyc|ryzen|双路/i.test(text)) hits++;
+    if (/\b\d+\s*(?:[ch](?=\d|\b)|核|vcpu\b)|xeon|epyc|ryzen|双路/i.test(text)) hits++;
     if (/\b\d+[cChH]\s*\d+(?:\.\d+)?[gGmM]\b|内存\s*[:：]?\s*\d+|\d+\s*GB?\s*DDR/i.test(text)) hits++;
     if (/\b\d+(?:\.\d+)?\s*(?:[gGtT]B?)\s*(?:nvme|ssd|hdd)|(?:硬盘|磁盘)\s*[:：]?\s*\d+|\d+\s*[x×*]\s*\d+\s*[tTgG]/i.test(text)) hits++;
     if (/\d+\s*(?:mbps|gbps|[mMgG]口)|(?:\d+(?:\.\d+)?\s*[tTgG]B?\s*(?:\/月|双向|单向|流量))|不限流|无限流量/i.test(text)) hits++;
-    if (/cn2|9929|4837|cmin2|cug|iplc|iepl|三网优化|国际线路|家宽|软银|iij|bgp/i.test(text)) hits++;
     return hits;
+  }
+
+  function countExplicitSpecHints(title = '', bodyText = '') {
+    return countHardwareHints(title, bodyText) + Number(hasRouteHint(title + '\n' + bodyText));
+  }
+
+  function hasRouteHint(text) {
+    return routeSignals(text).length > 0 || /国际线路|优化线路|回程绕|直连|\bbgp\b/i.test(text);
+  }
+
+  function missingDimensions(post, catalog = [], reports = [], evidence = reportRouteEvidence(reports)) {
+    const text = [post.title, post.bodyText, ...(post.opReplies || []).filter(r => !r.beforeMainEdit).map(r => cleanReply(r.text))].join('\n');
+    const hardwareText = reports.filter(r => r.type === 'NQ').map(r => r.text).join('\n');
+    const missing = [];
+    if (countHardwareHints(text, hardwareText) < 3 && !catalog.some(r => r.cpu && r.memory && r.disk)) missing.push('硬件配置');
+    if (!hasRouteHint(text) && !evidence.length && !advertisedRoute(text) && !catalog.some(r => hasRouteHint(r.model))) missing.push('线路');
+    return missing;
   }
 
   function formatTransferDisplay(transferMethod, pushFeeStatus, extraFee, extraFeeCurrency, extraFeeCny, isBuy = false) {
@@ -3085,6 +3312,23 @@
 
   // Only compare prices expressed for the same unit. Keep the quoted rate
   // verbatim when the model supplied that rate as the whole asking amount.
+  function trafficRateQuote(pricing, text) {
+    const amount = toFiniteNumber(pricing.amount);
+    if (!text || !(amount > 0) || pricing.amount_max != null || pricing.explicit_total ||
+        pricing.price_source === 'image' || !['total', 'quote', 'seller_quote'].includes(pricing.price_mode)) return null;
+    const rate = /(?<![\d.])([¥￥$€]?\s*(\d+(?:\.\d+)?)\s*(?:元|块钱?|刀|r|CNY|USD)?\s*[\/／]\s*(?:\d+(?:\.\d+)?\s*)?(?:[KMGT]B?(?![a-z])|流量))/gi;
+    for (const m of text.matchAll(rate)) {
+      if (Number(m[2]) !== amount) continue;
+      const prefix = text.slice(0, m.index);
+      if (/(?:总价|一口价|买断|合计|实付)\s*[:：]?\s*$/.test(prefix)) continue;
+      const rest = prefix + ' ' + text.slice(m.index + m[0].length);
+      if ([...rest.matchAll(/(?<![\d.])(\d+(?:\.\d+)?)\s*(?:元|块钱?|r|刀)?\s*(?:出|收)/gi)].some(q => Number(q[1]) === amount)) return null;
+      if (/(?:总价|一口价|买断|合计|实付)\s*[:：]?\s*[¥￥$€]?\s*\d/.test(rest)) return null;
+      return m[1].trim();
+    }
+    return null;
+  }
+
   function currencyRateQuote(pricing, text, single, tokenBalance) {
     if (!text || pricing.price_source === 'image' || pricing.explicit_total || pricing.amount_max != null) return null;
     const amount = toFiniteNumber(pricing.amount);
@@ -3129,13 +3373,18 @@
     return text.slice(start, Math.min(text.length, ...starts.filter(x => x > start)));
   }
 
-  function cashBalanceCurrency(text, amount, currency) {
+  function cashBalanceCurrency(text, amount, currency, single) {
+    const [title, ...body] = text.split('\n');
+    const balanceSale = single && /出[^，。；]{0,32}余额/i.test(title) &&
+      !/额度|积分|点数|充值|赠金|无余额|不含余额|tokens?|credits?/i.test(title);
+    // A bare foreign balance can follow a balance-sale title and transfer instructions.
+    const firstLine = balanceSale && body.find(line => line.trim())?.trim();
     const label = /(?<!无|没|没有|不含)(?:余额|账上|账[号户]里?(?:还有|有|剩)|\bbalance\b)/i;
     const joined = text.replace(/余额[，,]\s*(?=一共|共|合计)/g, '余额')
       .replace(/(余额|balance)[ \t]*[:：]?[ \t]*\r?\n(?=[ \t]*[¥￥$€£\d])/gi, '$1 ');
     for (const part of joined.split(/[，,。；;\n]/)) {
       if (/(?:api\s*(?:key)?|调用|流量)\s*额度|(?:积分|点数|tokens?|credits?)\s*余额/i.test(part)) continue;
-      for (const m of part.matchAll(/(?<![\d.])(\d+(?:\.\d+)?)(?![\d.]|\s*[亿万])\s*(里拉|港币|港元|美元|美金|人民币|欧元?|英镑|日元|刀|元|块|(?:TRY|HKD|USD|EUR|GBP|JPY|CNY|RMB)\b)?/gi)) {
+      for (const m of part.matchAll(/(?<![\d.])(\d+(?:\.\d+)?)(?![\d.]|\s*[亿万])\s*(里拉|港币|港元|美元|美金|人民币|欧元?|英镑|日元|加元|加币|澳元|新币|刀|元|块|(?:TRY|HKD|USD|EUR|GBP|JPY|CAD|AUD|SGD|CNY|RMB)\b)?/gi)) {
         if (Number(m[1]) !== amount) continue;
         const before = part.slice(0, m.index);
         const after = part.slice(m.index + m[0].length).trimStart();
@@ -3143,11 +3392,30 @@
             /^(?:剩余价值|残值|额度|充值|保号|月租|续费|买|流量|赠金|体验金|积分|点数|tokens?|credits?)/i.test(after)) continue;
         const unit = {里拉:'TRY',港元:'HKD',美金:'USD'}[m[2]] || normalizeCurrency(m[2]);
         if (label.test(part)) return currency || (m[2] ? unit : 'USD');
+        if (firstLine && !/额度|充值|流量|积分|赠金|点数|tokens?|credits?/i.test(firstLine) && firstLine.split(/[，,。；;]/).includes(part) && m[2] && unit !== 'CNY' &&
+            (!currency || unit === currency) && !before.trim() && !after) return unit;
         if (m[2] && (!currency || unit === currency) &&
             /(?<![不没无][包自附]?)(?:含|[自附]?带|卡内)\s*[:：]?\s*$/.test(before)) return unit;
       }
     }
     return null;
+  }
+
+  // Compare a stock count with an explicit minimum without treating either as an order.
+  function stockCount(token) {
+    const scaled = token.match(/^(\d+(?:\.\d+)?)(百|千|万|w)$/i);
+    if (scaled) return Number(scaled[1]) * ({ 百: 100, 千: 1000 }[scaled[2]] || 10000);
+    if (/^\d+$/.test(token)) return Number(token);
+    let total = 0, digit = 0;
+    for (const c of token) {
+      const scale = { 十: 10, 百: 100, 千: 1000, 万: 10000 }[c];
+      if (!scale) digit = c === '一' ? 1 : CN_SMALL_NUMS[c] || 0;
+      else {
+        total = scale === 10000 ? (total + digit || 1) * scale : total + (digit || 1) * scale;
+        digit = 0;
+      }
+    }
+    return total + digit;
   }
 
   function evaluateDeal(
@@ -3262,7 +3530,7 @@
       const points = scope.matchAll(/(?<![\d.])(\d+(?:\.\d+)?)\s*(?:点数|积分|credits?\b|tokens?\b|CU\b)/gi);
       const nonCash = [...points].some(m => Number(m[1]) === accountBalance || Number(m[1]) === Math.floor(accountBalance));
       // Require affirmative, deal-local cash evidence. A model-supplied currency alone is insufficient.
-      const cash = cashBalanceCurrency(timingCtx?.balanceText ?? postText, accountBalance, statedCurrency);
+      const cash = cashBalanceCurrency(timingCtx?.balanceText ?? postText, accountBalance, statedCurrency, isSingleDealPost);
       if (cash) accountBalanceCurrency = cash;
       if ((postText && !cash) || labelIsPromoOnly || postMentionsAmountAsPromo || nonCash) accountBalance = null;
     }
@@ -3376,8 +3644,9 @@
       !isMultiAlternatives && !isBalanceOnlyDeal && !isPaygDeal && accountBalanceCny > 0 && servers.length > 0 && residualKnownCount < servers.length;
 
     const ownEvidence = [deal?.title, deal?.pricing?.price_evidence, deal?.pricing?.raw_price_text].filter(Boolean).join('\n');
-    const rateQuote = currencyRateQuote(deal?.pricing || {}, hasDuplicateDealAmount ? ownEvidence : postText,
-      isSingleDealPost, accountBalanceCurrency === 'USDT' ? toFiniteNumber(deal?.account_balance) : null);
+    const rateQuote = trafficRateQuote(deal?.pricing || {}, isSingleDealPost ? postText : ownEvidence) ||
+      currencyRateQuote(deal?.pricing || {}, hasDuplicateDealAmount ? ownEvidence : postText,
+        isSingleDealPost, accountBalanceCurrency === 'USDT' ? toFiniteNumber(deal?.account_balance) : null);
     const prorate = !rateQuote && !['rent', 'group_buy'].includes(dealTradeType);
     const fullMachineResidualCny = prorate && !deal.pricing?.use_stated_residual && !isMultiAlternatives && !isPartialResidual && serverResidualSum !== null ? serverResidualSum : null;
     const partialMachineResidualCny = prorate && isPartialResidual ? serverResidualSum : null;
@@ -3579,8 +3848,8 @@
       const amtEsc = String(priceAmount).replace('.', '\\.');
       const nonPriceTail = `(?![\\d.]|\\s*(?:[KMGT]B?|Mbps|Gbps|核|C\\b|H\\b|线程|天|日|月|季|年|折|段|%|ms|(?:USDT|USD|EUR|CAD|HKD|CNY|RMB|U|刀|美元|欧元?|元|块|r)?\\s*(?:[\\/／]\\s*[月季年天]|每[月季年]|续费|[月季年]付)))`;
       const unitBoundGlobalRe = new RegExp(
-        `(?:(?<![\\d.])${amtEsc}\\s*(?:USDT|USD|EUR|CAD|HKD|CNY|RMB|U|刀|美元|欧元?|元|块|r)?\\s*[\\/／]\\s*([${units}])|` +
-        `(?:[¥￥$€]\\s*${amtEsc}|(?<![\\d.])${amtEsc}\\s*(?:USDT|USD|EUR|CAD|HKD|CNY|RMB|U|刀|美元|欧元?|元|块|r(?![a-z])|(?=\\s*一)))\\s*(?:一|1)\\s*([${units}])(?!\\s*(?:月|星期|礼拜|季度?|小时|多?月))|` +
+        `(?:(?<![\\d.])${amtEsc}\\s*(?:USDT|USD|EUR|CAD|HKD|CNY|RMB|U|刀|美元|欧元?|元|块钱?|r)?\\s*[\\/／]\\s*([${units}])|` +
+        `(?:[¥￥$€]\\s*${amtEsc}|(?<![\\d.])${amtEsc}\\s*(?:USDT|USD|EUR|CAD|HKD|CNY|RMB|U|刀|美元|欧元?|元|块钱?|r(?![a-z])|(?=\\s*一)))\\s*(?:一|1)\\s*([${units}])(?!\\s*(?:月|星期|礼拜|季度?|小时|多?月))|` +
         `每([${units}])\\s*(?:预算|总价|售价|出价|报价|单价)?\\s*[:：]?\\s*[¥￥$€]?\\s*${amtEsc}${nonPriceTail})`,
         'gi'
       );
@@ -3642,7 +3911,7 @@
     const countScope = isSingleDealPost ? postText : ownEvidence;
     // The model may omit the approximate count from a multi-item quote. Bind it to this item's number.
     const approximate = quantity && new RegExp(`(?:(?<![\\d.])${quantity}\\s*多|(?:大概|大约|约)\\s*有?\\s*${quantity})\\s*(?:个(?!月)|套|台|张|只|份|件)`).test(postText);
-    const uncertainCount = approximate || /(?:[一二两三四五六七八九][二三四五六七八九]|几十|十几|几百|[一二两三四五六七八九]十几)\s*[个套台张只份单人]/.test(countScope);
+    const uncertainCount = approximate || /(?:[一二两三四五六七八九][二三四五六七八九]|几[十百千万]|十几|[一二两三四五六七八九]十几)\s*[个套台张只份单人]/.test(countScope);
     const serviceLimit = /(?:限(?:接|量)?|接|名额)\s*[\d一二两三四五六七八九十]+\s*(?:人|单|名|位)/.test(countScope);
     if ((variableCount && isSingleDealPost) || uncertainCount || serviceLimit ||
         rateQuote) quantity = null;
@@ -3651,13 +3920,15 @@
     // Available slots and remaining inventory are not the buyer's order size.
     if (quantity && !isBuyDeal && isUnitPrice) {
       const clauses = unitScopeText.split(/[，,。；;\n]/);
-      const stock = /(还?剩余?|还有|库存|余|招|缺|来|出)\s*([\d一二两三四五六七八九十]+)\s*(个(?!月)|套|台|张|份|人|位)/;
-      const available = clauses.some(part => {
-        const m = part.match(stock);
-        return m && (m[1] !== '出' || m[3] === '个') && parseSmallCount(m[2]) === quantity &&
-          (isSingleDealPost || part.slice(m.index + m[0].length).split(/[^\d.]+/).some(n => n && Number(n) === priceAmount));
-      });
-      if (available && !/打包|一起出|起售|合售/.test(countScope)) quantity = null;
+      const count = String.raw`(?:\d+(?:\.\d+)?[百千万w]?|[零一二两三四五六七八九十百千万]+)`;
+      const measure = '(个(?!月)|套|台|张|份|人|位|件|只|单)';
+      const stock = new RegExp('(还?剩余?|还有|库存|余|招|缺|来|批量出|出)\\s*(' + count + ')\\s*' + measure, 'gi');
+      const minimum = new RegExp('(' + count + ')\\s*' + measure + '\\s*起(?:售|批|卖|购)', 'i').exec(countScope);
+      const available = clauses.some(part => [...part.matchAll(stock)].some(m =>
+        (m[1] !== '出' || m[3] === '个') && stockCount(m[2]) === quantity &&
+        (isSingleDealPost || ownEvidence.includes(part) ||
+          part.slice(m.index + m[0].length).split(/[^\d.]+/).some(n => n && Number(n) === priceAmount))));
+      if (available && (minimum ? stockCount(minimum[1]) !== quantity : !/打包|一起出|合售/.test(countScope))) quantity = null;
     }
     if (dealTradeType === 'group_buy') quantity = null;
     // Arithmetic conservation & "剩余价值+Push出" inclusion invariants:
@@ -4472,6 +4743,7 @@
             .replace(/^卖家要求/, '买家要求')
             .trim();
         }
+        resolveRouteEvidence(server, postText, externalSources, isSingleDealPost && d.servers.length === 1, isBuyDeal);
         // Remove redundant 被墙/送中 pitfalls already shown as red IP chips on this server
         if (sp.ipFlags.length) {
           for (const f of sp.ipFlags) allFlaggedIpFlags.add(f);
@@ -4585,7 +4857,7 @@
 
 配置和风险
 - 提炼 NQ/TQ/Check.Place 报告、原帖与截图中的 CPU 型号核数、内存、存储、流量、线路、IP 属性与解锁。区分双路与核数、结算区与机房、跨网与绕路。
-- 线路用结构化枚举：仅明确 CN2 GIA/CN2/9929/CMIN2/IEPL/IPLC/软银/IIJ/三网4837/三网优化 填 route_tier=optimized；电信163/联通4837/移动CMI 等普通民用回程填 direct；明显绕路填 detour。route_note 仅填极短补充（≤8字），勿抄长句或闲聊。
+- 线路单独标 route_source，仅本机报告中有对应路径才用 report；卖家描述用 post，截图用 image。禁止从机型库推断解锁、风险、延迟或丢包。仅明确 CN2 GIA/CN2/9929/CMIN2/IEPL/IPLC/软银/IIJ/三网4837/三网优化 填 route_tier=optimized；电信163/联通4837/移动CMI 等普通民用回程填 direct；明显绕路填 detour。route_note 仅填极短补充（≤8字），勿抄长句或闲聊。
 - IP 用结构化枚举：ip_flags 仅选有依据的标签（普通单IPv4省略，不填“质量未知”）；ip_risk 按实测库评级填 low(全低)/medium(最高中风险)/mixed_high(部分库高风险另含低风险)/high(普遍高风险或黑名单)/unknown(无实测或未知)。ip_note 仅填稀缺特征（如特殊IP段、25口开放）。
 - 解锁用结构化枚举：仅在有实测报告、截图或明确要求时填 unlock_platforms（IPv4优先，主流全解填 全解锁，否则列已解锁核心平台 NF/D+/TT/GPT/YT/Claude），禁止写“部分解锁”。无证据留空数组。求购条件勿标“卖家称”。
 - 社区机型库仅作参考，原帖已写明套餐价格或规格且与机型库不符时严禁套用机型库参数。仅在提供 web_search 且原帖、报告及机型库仍缺该型号规格或线路时，按厂商和具体型号查询。不确定留空。
@@ -4648,6 +4920,7 @@
             "disk": "容量和介质 或 null",
             "bandwidth": "容量bps 或 null",
             "traffic": "流量、周期与方向 或 null",
+            "route_source": "post | report | image | catalog | web_search | unknown",
             "route_tier": "optimized | direct | detour | unknown",
             "route_tags": ["CN2 GIA | CN2 | 9929 | CMIN2 | 三网4837 | 4837 | CMI | 163 | 软银 | IIJ | IEPL | IPLC | 三网优化 | 家宽 | 绕路"],
             "route_note": "枚举未覆盖的极短补充(≤8字，如单电信优化/高延迟/高丢包)，无填 null",
@@ -4694,7 +4967,7 @@
     },
   ];
 
-  function buildUserPrompt(postContext, todayStr, catalogRecords = [], reportTexts = [], allowWebSearch = false) {
+  function buildUserPrompt(postContext, todayStr, catalogRecords = [], reportTexts = [], searchDimensions = []) {
     const lines = [
       `当前日期：${todayStr}`,
       `标题：${postContext.title || '(无标题)'}`,
@@ -4728,7 +5001,7 @@
 
     if (Array.isArray(catalogRecords) && catalogRecords.length > 0) {
       lines.push('', '=== NodeSeek 社区机型库参考（不可覆盖原帖或实测报告） ===');
-      catalogRecords.slice(0, 8).forEach((rec) => {
+      catalogRecords.slice(0, 4).forEach((rec) => {
         const parts = [
           rec.vendor,
           rec.model,
@@ -4743,12 +5016,10 @@
       });
     }
 
-    const specHits = countExplicitSpecHints(postContext.title, postContext.bodyText);
-    if (allowWebSearch && reportTexts.length === 0 && specHits < 3 && (postContext.bodyText || '').length < 350) {
-      lines.push('', '提示：若上方机型库未精确匹配帖内具体型号且仍缺配置/流量/线路，可调用 web_search 查询具体型号作参考；查不到填 null。');
-    } else {
-      lines.push('', '请综合全部信息严格输出 json。');
+    if (Array.isArray(searchDimensions) && searchDimensions.length) {
+      lines.push('', '若能确定具体型号且仍缺' + searchDimensions.join('或') + '，可调用 web_search 仅补缺失项，查不到填 null。');
     }
+
     return lines.join('\n');
   }
 
@@ -4914,6 +5185,12 @@
       normalizeTransferMethod,
       extractStatedPremiumFromFormula,
       countExplicitSpecHints,
+      rankCatalogRecords,
+      lookupMachineCatalog,
+      advertisedRoute,
+      reportRouteEvidence,
+      routeDisplay,
+      missingDimensions,
       formatTransferDisplay,
       formatSoldStatusLabel,
       extractReportUrls,
@@ -5080,9 +5357,9 @@
   }
 
   async function lookupMachineCatalog(title, bodyText, config) {
-    if (!config.useCatalogLookup) return [];
+    if (!config.useCatalogLookup) return { records: [], stats: null };
     const queries = extractCatalogQueries(title, bodyText);
-    if (!queries.length) return [];
+    if (!queries.length) return { records: [], stats: null };
     const postVendorKeys = new Set(detectMentionedVendors(`${title || ''}\n${bodyText || ''}`).map(canonicalVendorKey));
 
     const cache = loadJsonStore(STORAGE_KEYS.CATALOG_CACHE, {});
@@ -5128,7 +5405,8 @@
       );
       GM_setValue(STORAGE_KEYS.CATALOG_CACHE, trimmed);
     }
-    return collected.slice(0, 8);
+    const records = rankCatalogRecords(title, bodyText, collected);
+    return { records, stats: { fetched: collected.length, matched: records.length } };
   }
 
   function fetchNqReportViaBgTab(url) {
@@ -6630,7 +6908,7 @@
       render('main');
 
       try {
-        let fxPack, catalogRecords, reportTexts, imgRes;
+        let fxPack, catalog, reportTexts, imgRes;
         const checkBlockedImages = (res) => {
           if (res?.blockedHosts?.size > 0) {
             const hosts = Array.from(res.blockedHosts).join('、');
@@ -6649,7 +6927,7 @@
             updateProgress(msg);
           });
           checkBlockedImages(imgRes);
-          [fxPack, catalogRecords, reportTexts] = await Promise.all([
+          [fxPack, catalog, reportTexts] = await Promise.all([
             getFxRates(config, forceRefresh),
             lookupMachineCatalog(post.title, post.bodyText, config),
             fetchReportTexts(post.reportUrls, config, (msg) => {
@@ -6657,7 +6935,7 @@
             }, forceRefresh),
           ]);
         } else {
-          [fxPack, catalogRecords, reportTexts, imgRes] = await Promise.all([
+          [fxPack, catalog, reportTexts, imgRes] = await Promise.all([
             getFxRates(config, forceRefresh),
             lookupMachineCatalog(post.title, post.bodyText, config),
             fetchReportTexts(post.reportUrls, config, (msg) => {
@@ -6672,14 +6950,12 @@
 
         const todayStr = formatDateYmd();
         const searchEndpoint = resolveSearchEndpointUrl(config.apiBaseUrl);
-        const specHintCount = countExplicitSpecHints(post.title, post.bodyText);
-        const canOfferWebSearch = Boolean(
-          config.useWebSearch &&
-            searchEndpoint &&
-            !isSearchEndpointKnownUnsupported(searchEndpoint) &&
-            reportTexts.length === 0 &&
-            specHintCount < 4
-        );
+        const catalogRecords = catalog.records;
+        const routeEvidence = reportRouteEvidence(reportTexts);
+        const opReplies = config.includeOpReplies ? post.opReplies : [];
+        const searchDimensions = config.useWebSearch && searchEndpoint && !isSearchEndpointKnownUnsupported(searchEndpoint)
+          ? missingDimensions({ title: post.title, bodyText: post.bodyText, opReplies }, catalogRecords, reportTexts, routeEvidence)
+          : [];
         const userText = buildUserPrompt(
           {
             title: post.title,
@@ -6690,12 +6966,12 @@
               ? truncateText(cleanArticleText(post.opArticle, false, true, imgRes.imageIndices), 12000)
               : post.bodyText,
             imageCount: imgRes.images.length,
-            opReplies: config.includeOpReplies ? post.opReplies : [],
+            opReplies,
           },
           todayStr,
           catalogRecords,
           reportTexts,
-          canOfferWebSearch
+          searchDimensions
         );
 
         const { parsed, meta } = await callOpenAiCompatibleApi({
@@ -6703,7 +6979,7 @@
           systemPrompt: SYSTEM_PROMPT,
           userText,
           images: imgRes.images,
-          allowWebSearch: canOfferWebSearch,
+          allowWebSearch: searchDimensions.length > 0,
           onProgress: (msg) => {
             updateProgress(msg);
           },
@@ -6712,6 +6988,10 @@
         // Re-check siteNotice right after async calls in case Vue hydrated .risk-alert after click
         const latestNotice = post.siteNotice || extractNodeSeekPost().siteNotice;
         const savedSources = {
+          routeEvidence,
+          catalogStats: catalog.stats,
+          catalogRoutes: catalogRecords.map(r => routeSignals(r.model)).filter(tags => tags.length),
+          searched: Boolean(meta.searchQueries?.length),
           reportTypes: reportTexts.map((r) => r.type), imageCount: imgRes.images.length, imageTotal: imgRes.total,
           posterPrices: imgRes.posterPrices,
           blockedImageHosts: Array.from(imgRes.blockedHosts || []),
@@ -7016,7 +7296,7 @@
             { k: '硬盘', v: sp.disk },
             { k: '带宽', v: sp.bandwidth },
             { k: '流量', v: sp.traffic },
-            { k: '线路', v: sp.route, hl: sp.routeKind !== undefined ? sp.routeKind : getSpecHighlightKind('线路', sp.route) },
+            { k: '线路', v: routeDisplay(sp), hl: sp.routeKind !== undefined ? sp.routeKind : getSpecHighlightKind('线路', sp.route) },
             { k: 'IP', chips: Array.isArray(sp.ipChips) && sp.ipChips.length ? sp.ipChips : null, v: sp.ipQuality },
             { k: '解锁', v: sp.unlock, hl: sp.unlockKind !== undefined ? sp.unlockKind : getSpecHighlightKind('解锁', sp.unlock) },
             { k: '过户', v: inlineTransferMethod && sIdx === deal.servers.length - 1 ? inlineTransferMethod : null },

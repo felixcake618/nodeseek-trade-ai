@@ -1025,7 +1025,7 @@ test('normalizeTransferMethod, normalizeCpuSpec, report dedup, and spec-hint sea
   });
   assert.deepEqual(res.sourceLabels, ['实测:TQ+Check.Place']);
 
-  // Full-spec dedicated server post suppresses unnecessary web_search hint
+  // No search dimensions requested when the user has disabled the tool.
   const fullSpecs = api.countExplicitSpecHints(
     '1200出 Vpsnerds 德国 125$/year Xeon D-1540 · 64 GB DDR4 · 2×2T HDD 杜甫',
     '中奖G口（无限流量Fair use）地区德国'
@@ -1041,7 +1041,7 @@ test('normalizeTransferMethod, normalizeCpuSpec, report dedup, and spec-hint sea
     '2026-12-13',
     [],
     [],
-    true
+    []
   );
   assert.doesNotMatch(fullPrompt, /web_search/);
 });
@@ -2644,7 +2644,8 @@ test('controlled vocabulary normalizes structured and legacy specs into atomic c
   assert.equal(s1.specs.unlock, 'TT/GPT/YT · NF仅自制');
 
   assert.equal(s2.specs.routeTier, 'optimized');
-  assert.equal(s2.specs.routeKind, 'route');
+  assert.equal(s2.specs.routeKind, null); // NQ badge alone cannot verify one server in a bundle
+  assert.equal(s2.specs.routeSource, 'reference');
   assert.equal(s2.specs.route, 'CN2 GIA / 9929 / CMIN2');
   assert.deepEqual(s2.specs.ipChips, [
     { text: '广播IP', kind: null },
@@ -5578,5 +5579,203 @@ test('whole-title sale and pause markers override stale trading states only', ()
     const ev=api.evaluateTradeAnalysis({trade_type:'sell',trade_status:'trading',deals:[{status:'trading'}]},'2026-12-15',FX,'',{postText});
     assert.equal(ev.tradeStatus,want,postText);
     assert.equal(ev.deals[0].status,want,postText);
+  }
+});
+
+test('catalog ranks specific plans and rejects wrong family, location, currency, cycle and price', () => {
+  const target = {vendor:'DMIT',model:'LAX.AN4.EB.CORONA',renewalCycle:'年付',renewalAmount:'49.90',currency:'USD 美元'};
+  const bad = [
+    {model:'LAX.AN4.Pro.MALIBU'}, {model:'HKG.AS3.EB.CORONA'}, {vendor:'VMISS'},
+    {renewalCycle:'月付'}, {renewalAmount:9.9}, {currency:'CAD'},
+  ].map(x => ({...target,...x}));
+  const title = '出 DMIT 洛杉矶 LAX.AN4.EB.CORONA 49.9刀/年';
+  assert.deepEqual(api.rankCatalogRecords(title,'',bad),[]);
+  assert.deepEqual(api.rankCatalogRecords(title,'',[...bad,target,{...target,id:2}]),[target]);
+  assert.deepEqual(api.rankCatalogRecords('出 DMIT','',[target]),[]);
+  assert.deepEqual(api.rankCatalogRecords('收 DMIT CORONA 69o','',[{...target, currency:'EUR 欧元',renewalAmount:9.9}]),[]);
+  assert.deepEqual(api.rankCatalogRecords('出 DMIT LA CORONA','手续费 10美元，售价200元',[target]),[target]);
+});
+
+test('catalog aliases and Top 4 retain the strongest matches even at the end', () => {
+  const records = ['OSA','TKY','TYO','HK','SG','SGP','LAX'].map(region=>({vendor:'VMISS', model:region+'.TRI.Basic'}));
+  assert.deepEqual(api.rankCatalogRecords('VMISS 东京 TRI','',records),records.slice(1,3));
+  assert.deepEqual(api.rankCatalogRecords('VMISS JP TRI','',records),records.slice(0,3));
+  assert.deepEqual(api.rankCatalogRecords('VMISS 新加坡 TRI','',records),records.slice(4,6));
+  assert.deepEqual(api.rankCatalogRecords('VMISS HKG TRI','',records),[records[3]]);
+  const ranked = api.rankCatalogRecords('VMISS TRI','',records);
+  assert.equal(ranked.length,4);
+  const named = {vendor:'VMISS',model:'TRI'};
+  assert.equal(api.rankCatalogRecords('VMISS TRI','',[...records,named])[0],named);
+  assert.deepEqual(api.rankCatalogRecords('DMIT 香港','VMISS 洛杉矶 TRI',records),[records.at(-1)]);
+});
+
+test('advertised routing is scoped by vendor and family without assuming individual carrier paths', () => {
+  for (const [text, label] of [
+    ['DMIT LAX.AN4.EB.CORONA','Eyeball 对华优化'], ['DMIT HKG.AS3.Pro.MINI','含 CN2 GIA'],
+    ['DMIT TYO.AS3.T1','Tier 1 国际线路'], ['vmiss US.LA.TRI.Basic','三网优化'],
+    ['VMISS JP.TKY.IIJ','IIJ'], ['HostDare JSSD2','软银'], ['搬瓦工 CN2 GIA-E','CN2 GIA'],
+    ['其他商家 LAX.AN5.Pro',null], ['DMIT Pro',null], ['搬瓦工 DC9',null],
+    ['DMIT LA Pro + VMISS TRI',null], ['VMISS TRIAGE',null],
+  ]) assert.equal(api.advertisedRoute(text),label,text);
+});
+
+function routeTestCard(text, specs, reports=[], extra={}, trade_type='sell') {
+  const ctx = {postText:text, reportTypes:reports.map(r=>r.type), routeEvidence:api.reportRouteEvidence(reports),imageCount:0,...extra};
+  return api.evaluateTradeAnalysis({trade_type,deals:[{servers:[{specs}]}]},'2026-12-15',FX,'',JSON.parse(JSON.stringify(ctx))).deals[0].servers[0].specs;
+}
+
+test('route provenance requires matching route evidence, including after a cache round trip', () => {
+  const claim = {route_tags:['CN2 GIA'],route_source:'report'};
+  const genuine = [{type:'TQ',text:'回程线路：电信 CN2 GIA，联通 AS9929'}];
+  const measured = routeTestCard('出美国服务器',claim,genuine);
+  assert.equal(api.routeDisplay(measured),'CN2 GIA · 实测');
+  assert.equal(measured.routeKind,'route');
+  for(const fake of [
+    {type:'Check.Place',text:'回程线路 CN2 GIA'}, {type:'NQ',text:'IP质量 NF 美国解锁'},
+    {type:'TQ',text:'回程测试失败，卖家称 CN2 GIA'}, {type:'NQ',text:'联通回程 AS9929'}
+  ]) {
+    const sp = routeTestCard('卖家称 CN2 GIA',claim,[fake]);
+    assert.equal(api.routeDisplay(sp),'CN2 GIA · 卖家称');
+    assert.equal(sp.routeKind,null);
+  }
+  assert.equal(api.routeDisplay(routeTestCard('收 CN2 GIA',claim,genuine,{},'buy')),'CN2 GIA');
+  assert.equal(api.routeDisplay(routeTestCard('出机器',claim)),null);
+  assert.equal(api.routeDisplay(routeTestCard('出机器',{route:'实测：CN2 GIA'},[],{imageCount:1})),'CN2 GIA · 参考');
+});
+
+test('local family fallback never supplies IP or unlock flags and never overwrites a real route', () => {
+  const sp = routeTestCard('DMIT LAX.AN5.Pro.MINI',{});
+  assert.equal(api.routeDisplay(sp),'含 CN2 GIA · 官方');
+  assert.deepEqual(sp.ipFlags,[]);
+  assert.equal(sp.unlock,null);
+  assert.equal(api.routeDisplay(routeTestCard('DMIT LAX.AN5.Pro.MINI',{route_source:'report',route_tier:'direct',route_tags:['4837']},
+    [{type:'NQ',text:'三网回程 联通 AS4837'}])), '普通直连(4837) · 实测');
+});
+
+test('missing dimensions drive search hints even for long posts with IP-only reports', () => {
+  const post = {title:'VPS 2C4G 50G SSD 100Mbps',bodyText:'详细说明'.repeat(120)};
+  const ip = [{type:'Check.Place',text:'IP质量 低风险'}];
+  const route = [{type:'TQ',text:'回程 联通 AS9929'}];
+  const gap = api.missingDimensions(post,[],ip);
+  assert.deepEqual(gap,['线路']);
+  assert.match(api.buildUserPrompt(post,'2026-12-15',[],ip,gap),/仍缺线路.*web_search/);
+  assert.deepEqual(api.missingDimensions(post,[],route),[]);
+  assert.deepEqual(api.missingDimensions({title:'VPS'},[],route),['硬件配置']);
+  assert.deepEqual(api.missingDimensions({title:'VPS'},[{model:'US.LA.9929',cpu:'1C',memory:'2G',disk:'10G'}],ip),[]);
+  assert.doesNotMatch(api.buildUserPrompt(post,'2026-12-15',[],ip,[]),/web_search/);
+});
+
+test('TQ carrier table validates all plain networks and rejects unrelated hosts and partial matches', () => {
+  const table = {type:'TQ',url:'https://tcpquality.org/r/sample',text:'IPv4回程 三网概览 电信 / 联通 / 移动 北京 163 250ms 0% / 4837 215ms 0% / CMI 237ms 3%'};
+  const specs = {route_tags:['163','4837','CMI'],route_tier:'direct',route_source:'report'};
+  const result = routeTestCard('VPS',specs,[table]);
+  assert.equal(api.routeDisplay(result),'普通直连(163/4837/CMI) · 实测');
+  assert.equal(result.routeKind,null);
+  assert.deepEqual(api.reportRouteEvidence([{...table,url:'https://example.org/r/sample'}]),[]);
+  assert.notEqual(routeTestCard('VPS',specs,[{...table,text:'回程联通 AS4837'}]).routeSource,'report');
+});
+
+test('multiple machines cannot inherit a single report and cached claims cannot self-certify', () => {
+  const specs = {route_tags:['9929'],route_source:'report'};
+  const servers = [{specs},{specs}];
+  const ctx = {postText:'两台 VPS',reportTypes:['NQ'],routeEvidence:[['9929']]};
+  const result = api.evaluateTradeAnalysis({trade_type:'sell',deals:[{servers}]},'2026-12-15',FX,'',ctx);
+  for (const server of result.deals[0].servers) assert.equal(api.routeDisplay(server.specs),'9929 · 参考');
+  const legacy = routeTestCard('VPS',specs,[],{routeEvidence:undefined,reportTypes:['TQ']});
+  assert.equal(api.routeDisplay(legacy),'9929 · 参考');
+});
+
+test('route evidence accepts bracketed 163 and longer carrier sections without certifying bare numbers', () => {
+  const paths = text => api.reportRouteEvidence([{type:'NQ',text}]).flat();
+  assert.ok(paths('回程 联通 AS4837\n' + ' '.repeat(300) + '[ 163 ]').includes('163'));
+  assert.ok(paths('三网回程 电信 (上海) 163 联通 AS4837').includes('163'));
+  for (const text of ['回程 电信 163ms','回程 电信 163.10.0.1','回程 电信 163.com','IP风险 163']) {
+    assert.ok(!paths(text).includes('163'),text);
+  }
+});
+
+test('partial ordinary backbone matches preserve the route and limit the measured claim to one report', () => {
+  const specs = {route_source:'report',route_tier:'detour',route_tags:['163','4837','CMI']};
+  const partial = routeTestCard('服务器',specs,[{type:'NQ',text:'回程 联通 AS4837 移动 CMI'}]);
+  assert.equal(partial.routeSource,'report');
+  assert.match(api.routeDisplay(partial),/绕路.*实测仅 4837\/CMI$/);
+  const split = routeTestCard('服务器',specs,[{type:'NQ',text:'回程 AS4837'},{type:'TQ',text:'回程 CMI'}]);
+  assert.equal(split.routeSource,'reference');
+  assert.ok(split.route);
+  const opt = routeTestCard('服务器',{...specs,route_tags:['163','4837','CMI','CMIN2']},
+    [{type:'TQ',text:'回程 电信163 联通4837 移动CMI'}]);
+  assert.equal(opt.routeSource,'reference');
+  assert.equal(opt.routeKind,null);
+  assert.notEqual(routeTestCard('服务器',{...specs,route_tags:['绕路']},[{type:'NQ',text:'回程 CMI'}]).routeSource,'report');
+});
+
+test('bulk stock and MOQ stay independent, including Chinese and scaled counts', () => {
+  const deal = {is_unit_price:true,pricing:{price_mode:'total',amount:5},escrow:{mentioned:true}};
+  for (const [label,quantity] of [['一万',10000],['1w',10000],['2千',2000],['三百',300],['一千两百',1200],['几千',3000],['300',300]]) {
+    const c=evaluatePost('批量出'+label+'个，5块钱一个，十个起批',[{...deal,quantity}])[0].computed;
+    assert.equal(c.quantity,null,label);
+    assert.equal(c.quantityUnit,'个');
+    assert.equal(c.priceLabel,'单价');
+    assert.equal(c.escrow.feeCny,3);
+  }
+  for(const [text,count] of [['库存三百个，三百个起售',300],['库存300个，10个起售',null],['库存3个，打包',3]]) {
+    const c=evaluatePost(text+'，5元/个',[{...deal,quantity:count || 300}])[0].computed;
+    assert.equal(c.quantity,count,text);
+  }
+});
+
+test('traffic rates do not create totals, residual discounts or fees, including separate tiers', () => {
+  const item = amount => ({pricing:{price_mode:'total',amount},escrow:{mentioned:true}});
+  for(const [price,amount] of [['1元 / 10GB',1],['390/t',390],['0.5刀／GB',0.5]]) {
+    const c=evaluatePost('流量单价 '+price,[item(amount)])[0].computed;
+    assert.equal(c.askingTotalCny,null);
+    assert.equal(c.priceMode,'negotiable');
+    assert.equal(c.rawPriceText,price);
+    assert.equal(c.premiumCny,null);
+  }
+  for (const text of ['100元出 2C/10GB','总价100，流量100元/T','100出，超量100元/T','总价100元/10GB','100/100Mbps','100元/台']) {
+    assert.equal(evaluatePost(text,[item(100)])[0].computed.askingTotalCny,100,text);
+  }
+  assert.equal(evaluatePost('100元/月',[item(100)])[0].computed.rateQuote,null);
+  const tiers = ['1元/10G','1元/位'].map(raw_price_text=>({pricing:{...item(1).pricing,raw_price_text}}));
+  const [usage,slot]=evaluatePost('1元/10G 或 1元/位',tiers,'group_buy');
+  assert.equal(usage.computed.askingTotalCny,null);
+  assert.equal(slot.computed.askingTotalCny,1);
+});
+
+test('cash balance offers accept bare foreign currency on the next line without treating credit or bills as cash', () => {
+  for(const [unit,currency] of [['cad','CAD'],['加元','CAD'],['加币','CAD'],['AUD','AUD'],['澳元','AUD'],['SGD','SGD'],['新币','SGD']]){
+    const deal={account_balance:15.71,account_balance_currency:currency,pricing:{price_mode:'total',amount:50}};
+    const c=evaluatePost('折价出售账户余额\n邮箱转移，15.71'+unit+'，50元出',[deal])[0].computed;
+    assert.equal(c.accountBalance,15.71);
+    assert.equal(c.accountBalanceCurrency,currency);
+    assert.equal(c.askingTotalCny,50);
+    for(const text of ['出售API额度余额\n15.71','出售余额\n续费15.71','出售余额\n15.71'+unit+'额度','出售账号\n15.71']){
+      assert.equal(evaluatePost(text+unit,[deal])[0].computed.accountBalance,null,text);
+    }
+  }
+});
+
+test('catalog keeps an exact foreign plan for approximate yuan conversions only when the cycle agrees', () => {
+  const model='LAX.AN4.EB.CORONA';
+  const plan={vendor:'DMIT',model,renewalCycle:'年付',renewalAmount:49.9,currency:'USD'};
+  assert.deepEqual(api.rankCatalogRecords('DMIT '+model,'续费约350元/年',[plan]),[plan]);
+  assert.deepEqual(api.rankCatalogRecords('DMIT '+model,'续费约350元/月',[plan]),[]);
+  assert.deepEqual(api.rankCatalogRecords('DMIT CORONA','续费约350元/年',[plan]),[]);
+});
+
+test('catalog stats count distinct retrieved candidates separately from ranked matches', async () => {
+  const records=['LAX.AN4.EB.CORONA','HKG.AS3.Pro.MINI'].map((model,id)=>({vendor:'DMIT',id,model}));
+  const old=globalThis.GM_getValue;
+  try {
+    const cached={fetchedAt:Date.now(),records};
+    globalThis.GM_getValue=()=>({dmit:cached,corona:cached});
+    const r=await api.lookupMachineCatalog('DMIT CORONA','',{useCatalogLookup:true});
+    assert.deepEqual(r.stats,{fetched:2,matched:1});
+    assert.deepEqual(r.records,[records[0]]);
+    assert.equal((await api.lookupMachineCatalog('DMIT','',{})).stats,null);
+  } finally {
+    if (old) globalThis.GM_getValue=old;
+    else delete globalThis.GM_getValue;
   }
 });

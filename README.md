@@ -4,7 +4,7 @@
 
 **[油叉安装](https://greasyfork.org/zh-CN/scripts/610644)** · **[GitHub 安装](https://raw.githubusercontent.com/felixcake618/nodeseek-trade-ai/main/nodeseek-trade-ai.user.js)** · [数据与隐私](#数据与隐私) · [更新记录](./CHANGELOG.md) · [反馈问题](https://github.com/felixcake618/nodeseek-trade-ai/issues)
 
-![出售帖分析示例，标价 ¥150，折价 ¥45.66，线路栏展示 TQ 实测延迟和丢包](./docs/example.png)
+![日本 VPS 出售示例，报价 ¥300，剩余价值 ¥321.32，折价 ¥21.32。卡片同时展示年付价格、中介费、线路、IP 风险、解锁平台与过户方式](./docs/example.png)
 
 需要 Tampermonkey 和自己的 **AI API Key**，无需部署后端或单独申请搜索 Key。打开帖子不会调用 AI。点击分析后，脚本会将帖子内容和默认启用的截图、楼主回复等发送给所选服务商。测试连接和分析都可能产生 API 费用。
 

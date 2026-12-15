@@ -5779,3 +5779,65 @@ test('catalog stats count distinct retrieved candidates separately from ranked m
     else delete globalThis.GM_getValue;
   }
 });
+
+test('a billing period attached to a bid cannot consume the next bid', () => {
+  const bids = [42, 85].map(amount => ({ pricing: { price_mode: 'total', amount } }));
+  for (const text of ['42收月付 85收年付', '42元收 季付 85元收 年付']) {
+    assert.deepEqual(evaluatePost(text, bids, 'buy').map(d => d.computed.askingTotalCny), [42, 85]);
+  }
+  assert.equal(evaluatePost('收月付 42 元的机器', [bids[0]], 'buy')[0].computed.askingTotalCny, null);
+});
+
+test('background sales do not override an explicitly single remaining item', () => {
+  const item = { quantity: 1, pricing: { price_mode: 'total', amount: 320 } };
+  assert.equal(evaluatePost('今天出三台，还有一台，320出', [item])[0].computed.quantity, null);
+  assert.equal(evaluatePost('出三台，320元/台', [item])[0].computed.quantity, 3);
+});
+
+test('slots and optional bundles do not set the order size or inflate escrow', () => {
+  const item = { quantity: 7, is_unit_price: true, pricing: { price_mode: 'total', amount: 90 }, escrow: { mentioned: true } };
+  for (const text of ['7个坑位', '7个车位', '手里面有7个号，最好一下打包带走', '手里有7个，可打包', '库存7个，打包便宜']) {
+    const c = evaluatePost(text + '，90元一个', [item])[0].computed;
+    assert.equal(c.quantity, null, text);
+    assert.equal(c.escrow.feeCny, 4.5, text);
+    assert.equal(c.isUnitPrice, true, text);
+  }
+  assert.equal(evaluatePost('库存7个，只打包出，90元一个', [item])[0].computed.quantity, 7);
+  const other = { pricing: { price_mode: 'total', amount: 34 } };
+  for (const separator of ['，', '。', '\n']) {
+    assert.equal(evaluatePost('7个坑位' + separator + '90元一个。另一个服务34元', [item,other])[0].computed.quantity, null);
+  }
+  assert.equal(evaluatePost('出7台，90元/台。另有7个车位，34元一个', [item,other])[0].computed.quantity, 7);
+});
+
+test('first-person escrow statements follow the author role', () => {
+  for (const [type,payer,wrong] of [['buy','buyer','seller'],['sell','seller','buyer']]) {
+    const d = { pricing: { price_mode: 'total', amount: 200 }, escrow: { mentioned: true, fee_payer: wrong } };
+    for (const text of ['我出中介费', '我付中介', '我承担 中介费']) {
+      assert.equal(evaluatePost(text, [d], type)[0].computed.escrow.payer, payer);
+    }
+    assert.equal(evaluatePost('我不付中介费', [d], type)[0].computed.escrow.payer, wrong);
+  }
+});
+
+test('standalone exchange rates can follow a token quantity on another line', () => {
+  const d = { pricing: { price_mode: 'total', amount: 6.8, currency: 'CNY' } };
+  for (const text of ['已收 币安内收15u（优先）\n6.8收', '出45 USDT\n6.8出']) {
+    const c = evaluatePost(text, [d], text.includes('收') ? 'buy' : 'sell')[0].computed;
+    assert.equal(c.askingTotalCny, null);
+    assert.match(c.rateQuote, /6\.8/);
+  }
+  for (const text of ['出2U服务器\n6.8出','出15U年付\n6.8出','出15U\n总价6.8出','收20U\n6.8收一台']) {
+    assert.equal(evaluatePost(text, [d])[0].computed.askingTotalCny, 6.8, text);
+  }
+});
+
+test('only an uploaded image and matching cash claim can corroborate a converted balance', () => {
+  const d = { account_balance: 12, account_balance_currency: 'USD', pricing: { price_mode: 'total', amount: 65 } };
+  const run = (postText,imageCount=1) => api.evaluateTradeAnalysis({trade_type:'sell',deals:[d]}, '2026-12-15', FX, '', {postText,imageCount}).deals[0].computed;
+  assert.equal(run('65出80余额空账号').accountBalanceCny, 80.3);
+  assert.equal(run('65出80余额空账号',0).accountBalance, null);
+  for (const text of ['65出83余额空账号','65出80余额API额度','65出80余额积分','65出80余额赠金','65出80刀余额','65出180余额']) {
+    assert.equal(run(text).accountBalance, null, text);
+  }
+});

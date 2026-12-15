@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Nodeseek交易助手
 // @namespace    https://github.com/nodeseek-trade-ai
-// @version      0.11.0
+// @version      0.11.1
 // @description  按需分析 NodeSeek 交易帖正文、截图、楼主回复和测评报告，在帖内展示报价、续费、剩余价值、溢折价及过户条件。需自备 AI API Key。
 // @homepageURL  https://github.com/felixcake618/nodeseek-trade-ai
 // @supportURL   https://github.com/felixcake618/nodeseek-trade-ai/issues
@@ -2050,6 +2050,9 @@
     if (pricing?.price_mode !== 'total' || !(pricing.amount > 0)) return false;
     const amounts = new Set();
     for (const m of text.matchAll(/(?:年付|月付|季付|半年付|(?<![手免无不])续费|年费|月费|季费)[^\S\r\n]*[:：]?[^\S\r\n]*[¥￥$€]?[^\S\r\n]*(\d+(?:\.\d+)?)(?:(?:[ \t]*(?:[-~～至/／、,]|或|或者)[ \t]*[¥￥$€]?[ \t]*(\d+(?:\.\d+)?))*)?/g)) {
+      // In adjacent bids the cycle can belong to the preceding offer.
+      if (/^(?:半年|[年月季])付/.test(m[0]) && /\d[ \t]*(?:元|块|r)?[ \t]*[收出][ \t]*$/i.test(text.slice(0, m.index)) &&
+          /^[ \t]*(?:元|块|r)?[ \t]*[收出]/i.test(text.slice(m.index + m[0].length))) continue;
       for (const n of m[0].matchAll(/\d+(?:\.\d+)?/g)) amounts.add(Number(n[0]));
     }
     for (const m of text.matchAll(/(\d+(?:\.\d+)?)[ \t]*(?:元|刀|美元|欧元?|港币|港元|英镑|加元|澳元|o|u|r|usd|cad|hkd|gbp|aud|sgd|jpy|cny|HK\$|CA\$|US\$|\$)?[ \t]*\/[ \t]*(?:年|月|季|yr?\b|mo?\b)/gi)) {
@@ -3356,6 +3359,11 @@
         if (Number(m[1]) === amount) return '汇率 ' + m[1];
       }
     }
+    if (amount >= 6 && amount <= 7.8 && normalizeCurrency(pricing.currency || 'CNY') === 'CNY') {
+      const asset = text.match(/([收出])[ \t]*(\d+(?:\.\d+)?[ \t]*U(?:SD[TC])?)\b(?!\s*(?:年|季|月|\/|款|服务器|主机|机柜))/i);
+      const quote = text.match(/^[ \t]*(\d+\.\d+)[ \t]*([收出])[ \t]*$/m);
+      if (asset && quote && asset[1] === quote[2] && Number(quote[1]) === amount) return '汇率 ' + quote[1] + ' ' + asset[0];
+    }
     const ratio = text.match(/(?<![\d.])1\s*[:：]\s*(\d+(?:\.\d+)?)(?![\d.])/);
     if (ratio && (/汇率|比例|比率|兑换/.test(text) || /^\s*[出收]/.test(text.slice(ratio.index + ratio[0].length))) && (Number(ratio[1]) === amount || /各种额度|任意面额|自定义金额/.test(text))) return ratio[0];
     return null;
@@ -3530,7 +3538,16 @@
       const points = scope.matchAll(/(?<![\d.])(\d+(?:\.\d+)?)\s*(?:点数|积分|credits?\b|tokens?\b|CU\b)/gi);
       const nonCash = [...points].some(m => Number(m[1]) === accountBalance || Number(m[1]) === Math.floor(accountBalance));
       // Require affirmative, deal-local cash evidence. A model-supplied currency alone is insufficient.
-      const cash = cashBalanceCurrency(timingCtx?.balanceText ?? postText, accountBalance, statedCurrency, isSingleDealPost);
+      const balanceText = timingCtx?.balanceText ?? postText;
+      let cash = cashBalanceCurrency(balanceText, accountBalance, statedCurrency, isSingleDealPost);
+      // A screenshot can give the exact foreign balance behind a rounded CNY listing.
+      if (!cash && isSingleDealPost && timingCtx?.haveImage && statedCurrency && !['CNY', 'USDT'].includes(statedCurrency)) {
+        const value = convertToCny(accountBalance, statedCurrency, fxToCny);
+        const title = balanceText.split('\n')[0];
+        const claim = title.match(/(?<![\d.$€£])(\d+(?:\.\d+)?)\s*(?:元|块|人民币)?\s*余额/);
+        if (claim && value > 0 && Number(claim[1]) > 0 && Math.abs(Number(claim[1]) - value) <= 2 &&
+            !/额度|充值|流量|积分|点数|赠金|体验金|无余额|不含|tokens?|credits?|\bCU\b/i.test(title)) cash = statedCurrency;
+      }
       if (cash) accountBalanceCurrency = cash;
       if ((postText && !cash) || labelIsPromoOnly || postMentionsAmountAsPromo || nonCash) accountBalance = null;
     }
@@ -3898,7 +3915,7 @@
         isUnitPrice = false;
       }
     }
-    if (!quantity && !isEffectiveBundled && !isMultiAlternatives) {
+    if (!quantity && !isEffectiveBundled && !isMultiAlternatives && (rawDealQty !== 1 || isBuyDeal || isUnitPrice)) {
       const qtyScope = [deal?.title, isSingleDealPost ? postText : ''].filter(Boolean).join('\n');
       const qm = qtyScope.match(/(?<!限量|前|总共|共计|[1一]号)(?:需要|求购|同款|再出|出|收)\s*([2-9]|[1-9]\d{1,2}|[二两双三四五六七八九十])\s*台(?!打包|合售)/);
       if (qm) quantity = parseSmallCount(qm[1]);
@@ -3922,13 +3939,19 @@
       const clauses = unitScopeText.split(/[，,。；;\n]/);
       const count = String.raw`(?:\d+(?:\.\d+)?[百千万w]?|[零一二两三四五六七八九十百千万]+)`;
       const measure = '(个(?!月)|套|台|张|份|人|位|件|只|单)';
-      const stock = new RegExp('(还?剩余?|还有|库存|余|招|缺|来|批量出|出)\\s*(' + count + ')\\s*' + measure, 'gi');
+      const stock = new RegExp('(还?剩余?|还有|库存|余|招|缺|来|批量出|手里(?:面)?有|出)\\s*(' + count + ')\\s*' + measure, 'gi');
+      const slots = new RegExp('(' + count + ')\\s*个?\\s*(?:坑位|车位)', 'gi');
       const minimum = new RegExp('(' + count + ')\\s*' + measure + '\\s*起(?:售|批|卖|购)', 'i').exec(countScope);
       const available = clauses.some(part => [...part.matchAll(stock)].some(m =>
         (m[1] !== '出' || m[3] === '个') && stockCount(m[2]) === quantity &&
         (isSingleDealPost || ownEvidence.includes(part) ||
           part.slice(m.index + m[0].length).split(/[^\d.]+/).some(n => n && Number(n) === priceAmount))));
-      if (available && (minimum ? stockCount(minimum[1]) !== quantity : !/打包|一起出|合售/.test(countScope))) quantity = null;
+      // A slot count can precede the item's unit price across punctuation.
+      const slotCount = [...unitScopeText.matchAll(slots)].some(m =>
+        stockCount(m[1]) === quantity && (isSingleDealPost || ownEvidence.includes(m[0]) ||
+          (hasUnitBound && unitScopeText.slice(m.index + m[0].length).replace(/^[，,。；;\s]+/, '').startsWith(hasUnitBound[0]))));
+      const bundle = /(?<!(?:最好|希望|可以|可|优先|支持|尽量)\s*(?:一下)?\s*)(?:打包|一起出|合售)(?!\s*(?:便宜|优惠|可议))/;
+      if ((available || slotCount) && (minimum ? stockCount(minimum[1]) !== quantity : !bundle.test(countScope))) quantity = null;
     }
     if (dealTradeType === 'group_buy') quantity = null;
     // Arithmetic conservation & "剩余价值+Push出" inclusion invariants:
@@ -4184,7 +4207,7 @@
       (isSingleDealPost || (allowSharedOpEscrow && !/不(?:包|含)\s*中(?:介)?|中介费?(?:自理|不包)|平摊|AA|(?:卖家|卖方|买家|买方|对方|你)(?:出|付|承担|包)\s*中(?:介)?|二选一/i.test(postText))) &&
       ['buy', 'sell'].includes(dealTradeType) &&
       !/不(?:包|含)\s*中(?:介)?|(?:卖家|卖方|买家|买方|对方|你)(?:出|付|承担|包)\s*中(?:介)?|包中介.{0,4}二选一/i.test(postText) &&
-      /(?:^|[，,。；;\s和与及/／])(?:中介(?:费)?\s*我(?:出|付|承担|包)|(?:我)?包中(?:介(?:费)?)?)(?=[，,。；;！!\s]|$)/.test(postText);
+      /(?:^|[，,。；;\s和与及/／])(?:中介(?:费)?\s*我(?:出|付|承担|包)|我(?:出|付|承担)\s*中介费?|(?:我)?包中(?:介(?:费)?)?)(?=[，,。；;！!\s]|$)/.test(postText);
     let escrowTerms = opPaysEscrow
       ? { ...escrowSource, mentioned: true, fee_payer: isBuyDeal ? 'buyer' : 'seller' }
       : escrowSource;

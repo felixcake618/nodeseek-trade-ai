@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Nodeseek交易助手
 // @namespace    https://github.com/nodeseek-trade-ai
-// @version      0.10.1
+// @version      0.10.2
 // @description  按需分析 NodeSeek 交易帖正文、截图、楼主回复和测评报告，在帖内展示报价、续费、剩余价值、溢折价及过户条件。需自备 AI API Key。
 // @homepageURL  https://github.com/felixcake618/nodeseek-trade-ai
 // @supportURL   https://github.com/felixcake618/nodeseek-trade-ai/issues
@@ -1946,6 +1946,8 @@
     return mid.length === 1 ? Number(mid[0][1]) : null;
   }
 
+  const routeNumber = /^(?:4837|9929|163|58807|58453|4134|10099)$/;
+
   // With only one extracted deal, multiple independent bids cannot safely
   // be attributed to its server. Preserve the quoted alternatives together.
   function bidTerms(title, current, pricing, servers = []) {
@@ -2012,7 +2014,7 @@
         }
         const hasCnyMarker = Boolean(m[1] || m[3]);
         if (hasCnyMarker) return true;
-        if (/^(?:4837|9929|163|58807|58453|4134|10099)$/.test(m[2])) return false;
+        if (routeNumber.test(m[2])) return false;
         const lineBefore = before.split('\n').pop().trim();
         const isLeadingOrAfterSpec = !lineBefore ||
           /^(?:[【\[［(（][^】\]］)）]+[】\]］)）])$/.test(lineBefore) ||
@@ -2266,7 +2268,16 @@
     const p = d.pricing;
     // Prefer an explicit labeled outcome ("成交价：168元") or leading title outcome over a trailing bare number in the title.
     const explicitOutcome = current.match(/(?:^|\n)\s*成交价\s*[:：]?\s*[￥¥]?(\d+(?:\.\d+)?)\s*(?:元|r)?(?=[，,。！!\s]|$)/i);
-    const leadingSold = title.match(/^(?:[【\[［(（]\s*)?(?:已出|成交)\s*[:：]?\s*[￥¥]?(\d+(?:\.\d+)?)\s*(?:元|r)?(?=[】\]］)）\s]|$)|^(?:[【\[［(（]\s*)?[￥¥]?(\d+(?:\.\d+)?)\s*(?:元|r)?\s*(?:已出|出了|成交)/i);
+    let leadingSold = title.match(/^(?:[【\[［(（]\s*)?(?:已出|成交)\s*[:：]?\s*[￥¥]?(\d+(?:\.\d+)?)\s*(?:元|块|r)?(?=[】\]］)）\s]|$)|^(?:[【\[［(（]\s*)?[￥¥]?(\d+(?:\.\d+)?)\s*(?:元|块|r)?\s*(?:已出|出了|成交)/i);
+    // An unlabeled number after 已出 may identify the product, not its price.
+    if (leadingSold?.[1] && !/[:：￥¥元块r]/i.test(leadingSold[0])) {
+      const token = leadingSold[1];
+      const body = text.slice(title.length);
+      const spec = new RegExp('(?<![\\d.])' + token.replace('.', '\\.') + '\\s*(?:[KMGT]B?\\b|Mbps|Gbps|核|段|款|线路)', 'i');
+      if (routeNumber.test(token) || spec.test(body) ||
+          (p.amount > 0 && Number(p.amount) !== Number(token) && (p.price_source === 'image' ||
+            [...body.matchAll(/\d+(?:\.\d+)?/g)].some(m => Number(m[0]) === Number(p.amount))))) leadingSold = null;
+    }
     const lineOutcome = current.match(/(?:^|\n)\s*[￥¥]?(\d+(?:\.\d+)?)\s*(?:元|r)?\s*(?:已出|出了|成交)(?=[，,。！!\s]|$)/i);
     let trailingSold = null;
     if (!explicitOutcome && !leadingSold && !lineOutcome) {
@@ -2503,6 +2514,11 @@
     const d = { ...deal, pricing: { ...deal.pricing } };
     // A stated sale amount wins over a newly prorated residual on later days.
     const current = currentOfferText(text);
+    const sumTitle = text.split('\n', 1)[0].match(/总价\s*[:：]?\s*[¥￥]?(\d+(?:\.\d+)?)\s*(?:元|r)?\s*[+＋]\s*[¥￥]?(\d+(?:\.\d+)?)\s*(?:元|r)?\s*出/i);
+    if (sumTitle && !d.pricing.explicit_total && !/降价|改价|现价/.test(current) && !/原价|成本|之前|原先/.test(sumTitle.input.slice(0, sumTitle.index))) {
+      Object.assign(d.pricing, { price_mode: 'total', currency: 'CNY', amount: round2(Number(sumTitle[1]) + Number(sumTitle[2])),
+        amount_max: null, discount_rate: null, explicit_total: true });
+    }
     // Bind the premium to its own currency when the seller also lists a foreign residual.
     const premium = current.match(/(?:剩余价值|残值)\s*\d+(?:\.\d+)?\s*(?:usd|eur|刀|美元|欧元?)\s*[+＋]\s*(\d+(?:\.\d+)?)\s*(?:元|cny|rmb)\s*溢价/i);
     if (premium && d.pricing.price_mode === 'residual_plus_premium') {
@@ -3082,15 +3098,16 @@
       }
     }
     if (!(amount > 0) || !fixed) return null;
-    const rate = /(?<![\d.])(\d+(?:\.\d+)?)\s*(?:元|RMB|CNY|r)?\s*(?:[\/／]\s*(?:美元|刀|USD[TC]?|U)(?![a-z])|收\s*\d+(?:\.\d+)?\s*(?:USDT|USDC|U)\b(?!\s*(?:年|季|月|\/|款|服务器|主机|机柜)))/gi;
+    const rate = /(?<![\d.])(\d+(?:\.\d+)?)\s*(?:元|RMB|CNY|r)?\s*(?:(?:[\/／每一]|(?<![\d.])1)\s*(?:美元|刀|USD[TC]?|U)(?![a-z])|收\s*\d+(?:\.\d+)?\s*(?:USDT|USDC|U)\b(?!\s*(?:年|季|月|\/|款|服务器|主机|机柜)))/gi;
     for (const m of text.matchAll(rate)) {
       if (Number(m[1]) === amount) return m[0];
     }
     if (!single || /总价|一口价|合计|实付/.test(text)) return null;
     // In a currency exchange the quoted decimal may be a rate, not a package price.
-    if (tokenBalance > 1 && normalizeCurrency(pricing.currency || 'CNY') === 'CNY' &&
+    if ((tokenBalance > 1 || /[收出]\s*\d+(?:\.\d+)?\s*(?:USDT|USDC|U)\b/i.test(text)) &&
+        normalizeCurrency(pricing.currency || 'CNY') === 'CNY' &&
         !/[\d.]\s*(?:元|块|rmb|cny)/i.test(text)) {
-      const offers = text.matchAll(/(?:\d+(?:\.\d+)?\s*(?:USDT|USDC|U)\b|打包|汇率)\s*[:：]?\s*(\d+\.\d+)(?![\d.a-z])/gi);
+      const offers = text.matchAll(/(?:\d+(?:\.\d+)?\s*(?:USDT|USDC|U)\b|打包|汇率)[ \t]*[:：]?[ \t]*(\d+\.\d+)(?![\d.a-z折%/／])/gi);
       for (const m of offers) {
         if (Number(m[1]) === amount) return '汇率 ' + m[1];
       }
@@ -3112,24 +3129,25 @@
     return text.slice(start, Math.min(text.length, ...starts.filter(x => x > start)));
   }
 
-  function hasCashBalance(text, amount, currency) {
+  function cashBalanceCurrency(text, amount, currency) {
     const label = /(?<!无|没|没有|不含)(?:余额|账上|账[号户]里?(?:还有|有|剩)|\bbalance\b)/i;
     const joined = text.replace(/余额[，,]\s*(?=一共|共|合计)/g, '余额')
       .replace(/(余额|balance)[ \t]*[:：]?[ \t]*\r?\n(?=[ \t]*[¥￥$€£\d])/gi, '$1 ');
-    return joined.split(/[，,。；;\n]/).some(part => {
-      if (/(?:api\s*(?:key)?|调用|流量)\s*额度|(?:积分|点数|tokens?|credits?)\s*余额/i.test(part)) return false;
+    for (const part of joined.split(/[，,。；;\n]/)) {
+      if (/(?:api\s*(?:key)?|调用|流量)\s*额度|(?:积分|点数|tokens?|credits?)\s*余额/i.test(part)) continue;
       for (const m of part.matchAll(/(?<![\d.])(\d+(?:\.\d+)?)(?![\d.]|\s*[亿万])\s*(里拉|港币|港元|美元|美金|人民币|欧元?|英镑|日元|刀|元|块|(?:TRY|HKD|USD|EUR|GBP|JPY|CNY|RMB)\b)?/gi)) {
         if (Number(m[1]) !== amount) continue;
         const before = part.slice(0, m.index);
         const after = part.slice(m.index + m[0].length).trimStart();
         if (/(?:充值|保号|月租|续费|残值|剩余价值|额度)\s*[:：]?\s*$/.test(before) ||
             /^(?:剩余价值|残值|额度|充值|保号|月租|续费|买|流量|赠金|体验金|积分|点数|tokens?|credits?)/i.test(after)) continue;
-        if (label.test(part)) return true;
         const unit = {里拉:'TRY',港元:'HKD',美金:'USD'}[m[2]] || normalizeCurrency(m[2]);
-        if (m[2] && unit === currency && /(?<![不没无]|不包)(?:含|自带|附带|卡内)\s*[:：]?\s*$/.test(before)) return true;
+        if (label.test(part)) return currency || (m[2] ? unit : 'USD');
+        if (m[2] && (!currency || unit === currency) &&
+            /(?<![不没无][包自附]?)(?:含|[自附]?带|卡内)\s*[:：]?\s*$/.test(before)) return unit;
       }
-      return false;
-    });
+    }
+    return null;
   }
 
   function evaluateDeal(
@@ -3200,7 +3218,7 @@
     const dealTradeType = TRADE_TYPE_LABELS[deal?.trade_type] ? deal.trade_type : parentTradeType;
     const isBuyDeal = dealTradeType === 'buy';
     let { status: effectivePushFeeStatus, sellerPaysTransfer, quote } = resolveTransferTerms(
-      deal, topPushFeeStatus, isSingleDealPost ? postText : '', dealTradeType === 'sell'
+      deal, topPushFeeStatus, isSingleDealPost ? postText : timingCtx?.sharedTransfer || '', dealTradeType === 'sell'
     );
     if (quote) {
       deal = { ...deal, pricing: { price_mode: 'quote', amount: Number(quote[1]), currency: 'CNY' },
@@ -3225,7 +3243,8 @@
     const balanceScope = isSingleDealPost ? postText : deal?.title || '';
     const quotedU = [...balanceScope.matchAll(/(?<![\d.])(\d+(?:\.\d+)?)\s*(?:USDT|U)\b(?!\s*(?:年|季|月|\/|款))/gi)]
       .some(m => Number(m[1]) === accountBalance);
-    const accountBalanceCurrency = quotedU ? 'USDT' : normalizeCurrency(deal?.account_balance_currency || 'USD');
+    const statedCurrency = quotedU ? 'USDT' : deal?.account_balance_currency && normalizeCurrency(deal.account_balance_currency);
+    let accountBalanceCurrency = statedCurrency || 'USD';
     if (accountBalance !== null && accountBalance > 0) {
       const promoRe = /赠金|体验金|试用金|免费额度|trial\s*credit/i;
       const dealLabelText = [deal?.title, ...servers.map((s) => [s.label, s.planName].filter(Boolean).join(' '))].filter(Boolean).join(' ');
@@ -3243,7 +3262,8 @@
       const points = scope.matchAll(/(?<![\d.])(\d+(?:\.\d+)?)\s*(?:点数|积分|credits?\b|tokens?\b|CU\b)/gi);
       const nonCash = [...points].some(m => Number(m[1]) === accountBalance || Number(m[1]) === Math.floor(accountBalance));
       // Require affirmative, deal-local cash evidence. A model-supplied currency alone is insufficient.
-      const cash = hasCashBalance(timingCtx?.balanceText ?? postText, accountBalance, accountBalanceCurrency);
+      const cash = cashBalanceCurrency(timingCtx?.balanceText ?? postText, accountBalance, statedCurrency);
+      if (cash) accountBalanceCurrency = cash;
       if ((postText && !cash) || labelIsPromoOnly || postMentionsAmountAsPromo || nonCash) accountBalance = null;
     }
     let accountBalanceCny = accountBalance !== null && accountBalance > 0
@@ -3620,12 +3640,14 @@
     }
     // Capacity and rough stock counts are not a commitment to buy that quantity.
     const countScope = isSingleDealPost ? postText : ownEvidence;
-    const uncertainCount = /(?:[一二两三四五六七八九][二三四五六七八九]|几十|十几|几百|[一二两三四五六七八九]十几)\s*[个套台张只份单人]/.test(countScope);
+    // The model may omit the approximate count from a multi-item quote. Bind it to this item's number.
+    const approximate = quantity && new RegExp(`(?:(?<![\\d.])${quantity}\\s*多|(?:大概|大约|约)\\s*有?\\s*${quantity})\\s*(?:个(?!月)|套|台|张|只|份|件)`).test(postText);
+    const uncertainCount = approximate || /(?:[一二两三四五六七八九][二三四五六七八九]|几十|十几|几百|[一二两三四五六七八九]十几)\s*[个套台张只份单人]/.test(countScope);
     const serviceLimit = /(?:限(?:接|量)?|接|名额)\s*[\d一二两三四五六七八九十]+\s*(?:人|单|名|位)/.test(countScope);
     if ((variableCount && isSingleDealPost) || uncertainCount || serviceLimit ||
         rateQuote) quantity = null;
     const preserveModelDupUnit = !isSingleDealPost && hasDuplicateDealAmount && isUnitPrice && postHasAnyUnitForAmt && !pricing?.price_evidence;
-    if (!quantity && !hasUnitBound && !preserveModelDupUnit) isUnitPrice = false;
+    if (!quantity && !hasUnitBound && !preserveModelDupUnit && !approximate) isUnitPrice = false;
     // Available slots and remaining inventory are not the buyer's order size.
     if (quantity && !isBuyDeal && isUnitPrice) {
       const clauses = unitScopeText.split(/[，,。；;\n]/);
@@ -4133,13 +4155,15 @@
     const postTitleLine = postText.split('\n', 1)[0].trim();
     const leadingRentDone = /^(?:[【\[［(（]\s*)?(?:已租|租到了)\s*(?:[】\]］)）]|\s|$)/.test(postTitleLine) &&
       !/未租|没租/.test(postTitleLine);
+    const paused = /^(?:[【\[［(（「]\s*)?(?:[+＋]?\d+\s*)?(?:先不出(?!租|口|吗|[?？])|不收咯)/.test(postTitleLine);
+    const suffixSold = rawDeals.length === 1 && /[（(【\[]\s*已[售出]\s*[）)】\]]$/.test(postTitleLine);
     const leadingClosed = /^[【\[［(（「]\s*(?:无了?|没了)\s*[】\]］)）」]/.test(postTitleLine) || /^(?:[【\[［(（「]\s*)?(?:(?:不出了|不卖了|不收了)(?!\s*吗)|(?:不出|不卖|不收|暂停(?:出|收|出售|求购)?|暂不(?:出|收)|停出|停收|已下架|封贴|封帖)(?![口租邮油费])(?=[】\]］)）」]|\s|[，,。！!]|$))/.test(postTitleLine);
     const pending = ['active', 'unknown', 'trading'].includes(tradeStatus);
-    if (pending && leadingClosed) {
+    if (pending && (leadingClosed || paused)) {
       tradeStatus = 'closed';
     } else if (
       pending &&
-      (leadingRentDone || /^(?:[【\[［(（]\s*)?(?:已\s*[+＋➕]?\s*\d+(?:\.\d+)?\s*(?:元|r)?[出收]|已出|出了|已售|已收|收到了|已收齐|已成交|已完成|已找到|出完了|有了)\s*(?:[】\]］)）]|\s|$)/.test(postTitleLine)) &&
+      (leadingRentDone || suffixSold || /^(?:[【\[［(（]\s*)?(?:已\s*[+＋➕]?\s*\d+(?:\.\d+)?\s*(?:元|r)?[出收]|已出|出了|已售|已收|收到了|已收齐|已成交|已完成|已找到|出完了|有了)\s*(?:[】\]］)）]|\s|$)/.test(postTitleLine)) &&
       !/未出|没出|未收|未租|没租/.test(postTitleLine)
     ) {
       tradeStatus = 'sold';
@@ -4269,7 +4293,13 @@
     if (siteRequiresEscrow && lowLevel && !topEscrow?.mentioned) broadcastEscrow = { mentioned: true, fee_payer: 'unknown' };
     if (!siteRequiresEscrow && anyDealHasEscrow && anyDealNoEscrow) broadcastEscrow = null;
     const allSameDirection = new Set(rawDeals.map((d) => TRADE_TYPE_LABELS[d?.trade_type] ? d.trade_type : tradeType)).size <= 1;
+    // Only share an isolated payer declaration, never an item's fee or price.
+    const sharedTransfer = !isSingleDealPost && allSameDirection &&
+      (postText.match(/(?:过户|push|转移)费/gi) || []).length === 1 &&
+      !/(?:不包|不含|另付)\s*(?:push|过户|转移)|(?:push|过户|转移)\s*(?:自理|平摊|各半)|买家(?:出|付|承担)\s*(?:push|过户|转移)/i.test(postText)
+      ? postText.match(/(?:^|[\s，,；;。])(?:过户|push|转移)费\s*[:：]?\s*卖家(?:出|付|承担)(?=[\s，,；;。]|$)/i)?.[0] : '';
     const timingCtx = {
+      sharedTransfer,
       refDateStr,
       postTime: externalSources?.postTime || null,
       postEditTime: externalSources?.postEditTime || null,

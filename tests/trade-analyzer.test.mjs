@@ -5506,3 +5506,77 @@ test('a rejected renewal-only budget cannot survive as a misleading requirement'
   const [real] = evaluatePost('收主机 年付10刀\n预算10刀',[d],'buy');
   assert.ok(real.requirements.includes('预算 10 刀'));
 });
+
+test('bare sold prefixes do not reprice routes, specs or independent body prices', () => {
+  const price = (title, body, amount=23) => evaluatePost(title+'\n'+body, [
+    {pricing:amount ? {price_mode:'total',amount} : {price_mode:'unknown'}}
+  ])[0].computed.askingTotalCny;
+  for (const id of [9929,4837,10099,163]) {
+    assert.equal(price('已出'+id, '23 出美国回程 '+id),23);
+    assert.equal(price('成交'+id, '线路资料',null),null);
+  }
+  assert.equal(price('已出512','内存512MB',null),null);
+  assert.equal(price('已出680','23元出主机'),23);
+  for (const title of ['已出：163','成交¥163','已出163块','163已出']) assert.equal(price(title,'23元出主机'),163,title);
+});
+
+test('approximate inventory never multiplies a price even in bundled listings', () => {
+  const item = {title:'标准版',quantity:30,is_unit_price:true,escrow:{mentioned:true},pricing:{price_mode:'total',amount:100}};
+  for (const qty of ['30多个','约30个','大概有30台','大约 30 套']) {
+    const [d,other] = evaluatePost('打包出\n标准版'+qty+'，每个100元\n新版3台，每台120元',
+      [item,{...item,title:'新版',quantity:3,pricing:{price_mode:'total',amount:120}}]);
+    assert.equal(d.computed.quantity,null,qty);
+    assert.equal(d.computed.priceLabel,'单价');
+    assert.equal(d.computed.escrow.feeCny,5);
+    assert.equal(other.computed.quantity,3);
+  }
+  assert.equal(evaluatePost('30台打包，每台100元，约30元运费',[item])[0].computed.quantity,30);
+});
+
+test('exchange unit prices survive a missing token balance and Chinese unit labels', () => {
+  const get=(text,amount)=>evaluatePost(text,[{pricing:{price_mode:'total',amount}}],'buy')[0].computed;
+  for (const text of ['收30U 6.9','收12USDT 6.9','6.9rmb一刀收','6.9元每美元','6.9元1刀收']) {
+    assert.equal(get(text,6.9).askingTotalCny,null,text);
+    assert.match(get(text,6.9).rateQuote,/6\.9/);
+  }
+  assert.equal(get('收1U 6.9/月',6.9).rateQuote,null);
+  for (const text of ['收30U 总价201元','收1U 6.9元服务器','收20U 6.9折','收20U 6.9，预算总价138元']) {
+    const amount = text.includes('201') ? 201 : text.includes('138') ? 138 : 6.9;
+    assert.equal(get(text,amount).askingTotalCny,amount,text);
+  }
+});
+
+test('only unambiguous shared transfer terms apply to same-direction offers', () => {
+  const a={title:'甲',push_fee_status:'buyer_pays',transfer_method:'改邮'};
+  const get=(text,type='buy')=>evaluatePost(text,[a,{...a,title:'乙',trade_type:type}],'buy').map(d=>d.computed.transferDisplay);
+  for (const x of get('收甲或乙\n过户费：卖家出')) assert.match(x,/卖家付过户费/);
+  for (const x of get('甲过户费卖家出，乙过户费买家出')) assert.doesNotMatch(x,/卖家付过户费/);
+  for (const x of get('收甲出乙\n过户费卖家出','sell')) assert.doesNotMatch(x,/卖家付过户费/);
+});
+
+test('carried cash requires matching units and positive evidence', () => {
+  const get=(text,currency)=>evaluatePost(text,[{account_balance:135,account_balance_currency:currency,pricing:{price_mode:'total',amount:75}}])[0].computed;
+  assert.equal(get('账号带135里拉').accountBalanceCurrency,'TRY');
+  assert.equal(get('账号带135里拉','TRY').accountBalance,135);
+  for (const text of ['不带135里拉','不自带135里拉','带135里拉额度','带135里拉续费','带135元']) {
+    assert.equal(get(text,'TRY').accountBalance,null,text);
+  }
+});
+
+test('explicit two-part title totals respect currency, later repricing and confirmed sales', () => {
+  const price=text=>evaluatePost(text,[{pricing:{price_mode:'total',amount:65}}])[0].computed.askingTotalCny;
+  assert.equal(price('总价65+32出主机'),97);
+  assert.equal(price('总价 65元＋2.5元 出'),67.5);
+  assert.equal(price('总价65+32出\n改价80出'),80);
+  assert.equal(price('总价65+32出\n成交价：90元'),90);
+  assert.equal(price('总价65+32刀出'),65);
+});
+
+test('whole-title sale and pause markers override stale trading states only', () => {
+  for (const [postText,want] of [['账号（已售）','sold'],['账号(已出)','sold'],['【+90先不出等赔偿】卖主机','closed'],
+    ['【不收咯】收主机','closed'],['甲（已出）乙仍在','trading'],['先不出租','trading'],['先不出吗','trading']]) {
+    const ev=api.evaluateTradeAnalysis({trade_type:'sell',trade_status:'trading',deals:[{status:'trading'}]},'2026-12-15',FX,'',{postText});
+    assert.equal(ev.tradeStatus,want,postText);
+    assert.equal(ev.deals[0].status,want,postText);
+  }
+});

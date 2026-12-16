@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Nodeseek交易助手
 // @namespace    https://github.com/nodeseek-trade-ai
-// @version      0.11.3
+// @version      0.11.4
 // @description  按需分析 NodeSeek 交易帖正文、截图、楼主回复和测评报告，在帖内展示报价、续费、剩余价值、溢折价及过户条件。需自备 AI API Key。
 // @homepageURL  https://github.com/felixcake618/nodeseek-trade-ai
 // @supportURL   https://github.com/felixcake618/nodeseek-trade-ai/issues
@@ -1757,6 +1757,11 @@
       }
     }
 
+    // A compute node code (site-series-index) is not an IP attribute.
+    const nodeCode = /^(?:宿主机|节点|node)?\s*[a-z]{2,5}[-_][a-z][a-z0-9]*[-_]\d+$/i;
+    if (ipNote) ipNote = ipNote.split(' · ').filter(n => !nodeCode.test(n)).join(' · ') || null;
+    if (legacyIpText && nodeCode.test(legacyIpText)) legacyIpText = null;
+
     // 3. Unlock: controlled platforms + short note, with legacy fallback
     const hasStructuredUnlock = Boolean(rawUnlockList.length > 0 || rawUnlockNote);
     let unlockPlatforms = [];
@@ -1896,8 +1901,14 @@
   /**
    * Normalize transfer method expressions and fix common 原邮/改邮 misclassifications.
    */
+  const forumPush = /^(?:论坛|ns|nodeseek)\s*邮箱\s*(?:转移|push)$/i;
+
   function normalizeTransferMethod(rawMethod, postText = '', allowPostOverride = false) {
     let m = cleanOptionalStr(rawMethod);
+    if (m && forumPush.test(m)) m = 'NS邮箱Push';
+    if (allowPostOverride && (!m || /^(?:官方)?push$/i.test(m)) &&
+        /(?:^|[\s,，。；;、：:])(?:论坛|ns|nodeseek)\s*邮箱\s*(?:转移|push)/i.test(postText) &&
+        !/官方\s*push|(?:不能|不支持|不可|无法)\s*(?:论坛|ns|nodeseek)邮箱/i.test(postText)) return 'NS邮箱Push';
     const noOriginal = /(?:无|非|没有?|不(?:带|含|给|提供|是)?)\s*(?:outlook|gmail|proton|qq|163|foxmail|微软)?\s*原[邮油]/i;
     const denied = noOriginal.test(m) || (allowPostOverride && noOriginal.test(postText));
     const noChange = /邮[箱件]?\s*(?:改不了|(?:不能|不可|无法|不支持)(?:修|更)?改)|(?:不能|不可|无法|不支持)\s*(?:修|更)?改[邮油]/;
@@ -1913,8 +1924,7 @@
       else if (/安全邮箱/.test(m)) m = '安全邮箱交付';
       else m = /账密/.test(m) ? '账密交付' : null;
     } else if (m) {
-      if (/^(?:论坛|ns)\s*邮箱\s*(?:转移|push)$/i.test(m)) m = 'NS邮箱Push';
-      else if (/原[邮油]/.test(m) && !/改邮|push|安全邮箱/i.test(m)) m = denied ? null : '原邮';
+      if (/原[邮油]/.test(m) && !/改邮|push|安全邮箱/i.test(m)) m = denied ? null : '原邮';
       else if (/^安全邮箱(?:交付)?$/i.test(m)) m = '安全邮箱交付';
     }
     if (allowPostOverride && (!m || m === '原邮' || m === '改邮') &&
@@ -2061,13 +2071,14 @@
       ? billing.expire_date.trim().slice(0, 10)
       : null;
 
-    const rawRemainingFromDate = expireDate ? diffCalendarDays(expireDate, refDateStr) : null;
+    const disputed = Boolean(billing.expiryConflict);
+    const rawRemainingFromDate = expireDate && !disputed ? diffCalendarDays(expireDate, refDateStr) : null;
     // Cached calendar plans may repeat nominal days. Fixed-day plans use unknown + cycle_days.
     const months = CYCLE_MONTHS[cycle];
     const period = !isPayg && months && nominalDays === defaultDays && rawRemainingFromDate !== null
       ? calendarPeriod(expireDate, refDateStr, months) : null;
     const cycleDays = period?.days ?? nominalDays;
-    const explicitRemainingDays = toFiniteNumber(billing.remaining_days);
+    const explicitRemainingDays = disputed ? null : toFiniteNumber(billing.remaining_days);
     // Circuit breaker: when explicit remaining_days and expire_date severely contradict each other (e.g. 9 days vs 2027-12-19 = 370 days),
     // halt unreliable date-derived residual valuation rather than fabricating a multi-cycle residual.
     const hasDateDaysConflict = Boolean(
@@ -2098,7 +2109,7 @@
 
     // Only compute prepaid residual value when NOT pay-as-you-go (balance-deducted)
     // and when the renewal price is verified from the post/screenshot itself.
-    if (!isPayg && !futureRate && !isReferencePrice && cycle !== 'onetime' && renewPrice !== null) {
+    if (!disputed && !isPayg && !futureRate && !isReferencePrice && cycle !== 'onetime' && renewPrice !== null) {
       const rate = currency === 'CNY' ? 1 : (toFiniteNumber(fxToCny?.[currency]) ?? FALLBACK_FX_TO_CNY[currency] ?? null);
       if (cycleDays && remainingDays !== null) {
         const days = period?.remaining ?? remainingDays;
@@ -2144,7 +2155,7 @@
       pitfalls,
       computed: {
         cycle,
-        cycleLabel: resolvedCycleLabel,
+        cycleLabel: disputed ? '续费' : resolvedCycleLabel,
         cycleDays,
         nominalDays,
         currency,
@@ -2157,6 +2168,7 @@
         isPayg,
         includesRenewal,
         expireDate: effectiveExpireDate,
+        expiryConflict: billing.expiryConflict || null,
         rawRemainingDays,
         remainingDays,
         isExpired,
@@ -3148,9 +3160,25 @@
     return d;
   }
 
+  function conflictingExpiry(text, server, singleServer) {
+    const date = server.billing?.expire_date;
+    const spec = server.label?.toString().match(/\d+c\d+g\d+g/i)?.[0];
+    for (const line of text.split(/[\n。；;]/)) {
+      if (!/到期|过期/.test(line) || !/后台|面板|系统/.test(line) ||
+          !/实际|应该|预计|据说|卖家称|不符|不一致/.test(line)) continue;
+      const dates = [...line.matchAll(/(?<!\d)((?:20)?\d{2})[-/.年]?(\d{2})[-/.月]?(\d{2})(?!\d)/g)]
+        .map(m => '20' + m[1].slice(-2) + '-' + m[2] + '-' + m[3])
+        .filter(d => parseIsoDateUtc(d) !== null);
+      const identified = date ? dates.includes(date) : singleServer || (spec && line.toLowerCase().includes(spec.toLowerCase()));
+      if (identified && dates.length === 2 && dates[0] !== dates[1]) return dates.join(' / ');
+    }
+    return null;
+  }
+
   function reconcileBilling(server, postText, dealTitle, singleServer, timingCtx = null) {
     if (!server || !postText) return server;
     const b = { ...server.billing };
+    b.expiryConflict = conflictingExpiry(postText, server, singleServer);
     const text = postText.split(/[\n，,。；;]/)
       .filter(s => !/隔壁|别家|别人的|以前|曾经|原价|对比/.test(s)).join('\n');
     if (singleServer) {
@@ -3388,6 +3416,7 @@
   }
 
   function formatServerTime(sc, deal, count) {
+    if (sc.expiryConflict) return '到期待核实 ' + sc.expiryConflict;
     if (sc.expireDate) {
       const days = sc.isExpired ? '已过期' : sc.remainingDays != null ? '剩' + sc.remainingDays + '天' : '';
       return '到期 ' + sc.expireDate + (days ? ' (' + days + ')' : '');
@@ -3575,6 +3604,14 @@
     const servers = rawServers.map((s) => {
       const one = rawServers.length === 1;
       let srv = reconcileBilling(s, postText, one ? deal.title : null, one && isSingleDealPost, timingCtx);
+      // Do not turn a screenshot into an inferred offer. Only value a single,
+      // separately priced machine after applying the post's rate corrections.
+      const bill = srv?.billing;
+      if (one && isSingleDealPost && deal.pricing?.price_mode === 'total' && deal.pricing.amount > 0 &&
+          bill?.price_source === 'image' && timingCtx?.haveImage && bill.currency &&
+          CYCLE_MONTHS[normalizeCycle(bill.cycle)] && bill.expire_date && !bill.expiryConflict) {
+        srv = { ...srv, billing: { ...bill, price_source: 'post' } };
+      }
       // Guard: a bare number (e.g. "剩余200") cannot simultaneously be ¥N residual/balance and N days without a day unit.
       const rd = toFiniteNumber(srv?.billing?.remaining_days);
       if (srv?.billing && !srv.billing.expire_date && rd !== null && rd > 0) {
@@ -4463,6 +4500,7 @@
       pitfalls: dealPitfalls,
       servers,
       computed: {
+        effectiveTransferMethod,
         isBundled: isEffectiveBundled,
         bundledIdenticalCount: hasIdenticalBundle ? bundleDeclaredCount : null,
         isAlternatives,
@@ -4568,6 +4606,31 @@
       if (hints.length >= 2) break;
     }
     return hints;
+  }
+
+  // Keep all quotes for calculations. Only collapse repeated machine rows when
+  // every bundle member has exactly one matching, individually priced sibling.
+  function bundleSummary(deals) {
+    const packs = deals.filter(d => d.computed.isBundled);
+    if (packs.length !== 1 || deals.length < 3 || deals.some(d =>
+      d.tradeType !== 'sell' || d.computed.priceMode !== 'total' || d.computed.askingTotalCny == null ||
+      d.computed.askingTotalMaxCny != null || d.computed.quantity > 1 || d.computed.extraFeeCny ||
+      d.computed.includedFeeCny || d.status !== deals[0].status)) return null;
+    const pack = packs[0], singles = deals.filter(d => d !== pack);
+    if (singles.length !== pack.servers.length || singles.some(d => d.servers.length !== 1)) return null;
+    const norm = v => String(v || '').toLowerCase().replace(/\s+/g, '').replace(/(\d)gb\b/g, '$1g');
+    const matches = (a, b) => {
+      const fields = ['cpu','memory','disk'].filter(k => a.specs[k] && b.specs[k]);
+      const sameName = a.label && norm(a.label) === norm(b.label);
+      return (sameName || fields.length === 3) &&
+        fields.every(k => norm(a.specs[k]) === norm(b.specs[k])) &&
+        ['provider','region'].every(k => !a[k] || !b[k] || norm(a[k]) === norm(b[k])) &&
+        ['expireDate','renewPrice','currency'].every(k => a.computed[k] == null || b.computed[k] == null || a.computed[k] === b.computed[k]);
+    };
+    const pairs = pack.servers.map(s => singles.filter(d => matches(s, d.servers[0])));
+    if (pairs.some(p => p.length !== 1) || new Set(pairs.flat()).size !== singles.length) return null;
+    const sum = round2(singles.reduce((total, d) => total + d.computed.askingTotalCny, 0));
+    return { index: deals.indexOf(pack), sum, saving: round2(sum - pack.computed.askingTotalCny) };
   }
 
   function evaluateTradeAnalysis(rawData, refDateStr, fxToCny, siteNotice = '', externalSources = null) {
@@ -4719,6 +4782,23 @@
       rawDeals[0] = { ...rawDeals[0], pricing: { price_mode: 'total', amount: poster[0], currency: 'CNY' } };
     }
     const topTransferMethod = normalizeTransferMethod(data.transfer_method, postText, isSingleDealPost);
+    const emailHandover = /邮箱转让|连(?:同|带)?邮箱(?:一起)?出|邮箱一并转让/.test(postText) &&
+      !/改邮|改绑|换绑|(?:不|无法|不能|不支持|不带|不含)\s*邮箱|push/i.test(postText);
+    rawDeals = rawDeals.map(d => {
+      if (!d) return d;
+      const method = d.transfer_method || topTransferMethod;
+      const terms = [d, ...(Array.isArray(d.servers) ? d.servers : []), ...(isSingleDealPost ? [data] : [])]
+        .flatMap(item => [...cleanStringList(item?.pitfalls), ...cleanStringList(item?.requirements)]);
+      if ((!method || /^(?:官方)?push$/i.test(method)) &&
+          (terms.some(t => forumPush.test(t)) || (isSingleDealPost && topTransferMethod === 'NS邮箱Push')) &&
+          !/官方\s*push|(?:不支持|不能|无法|不可)\s*(?:论坛|ns|nodeseek)邮箱/i.test(postText)) {
+        return {...d, transfer_method:'NS邮箱Push'};
+      }
+      if (emailHandover && (!method || method === '改邮') && (isSingleDealPost || d.is_bundled)) {
+        return {...d, transfer_method:'邮箱转让'};
+      }
+      return d;
+    });
     const topPushFeeStatus = ['included', 'buyer_pays', 'split', 'none', 'unknown'].includes(data.push_fee_status)
       ? data.push_fee_status
       : 'unknown';
@@ -4944,11 +5024,56 @@
       topPitfalls = topPitfalls.filter((p) => !isRedundantIpFlagPitfall(p, globalFlags, globalNamesByFlag));
     }
 
+    // Ordinary handover methods belong in the transfer field only. Never drop
+    // restrictions, extra fees or an unsupported/negated transfer method.
+    const ordinaryPush = p => forumPush.test(p) || /^官方\s*push$/i.test(p);
+    for (const d of deals) {
+      if (!/push/i.test(d.computed.transferDisplay || '')) continue;
+      for (const item of [d, ...d.servers]) {
+        item.requirements = item.requirements.filter(p => !ordinaryPush(p));
+        item.pitfalls = item.pitfalls.filter(p => !ordinaryPush(p));
+      }
+    }
+    if (deals.length && deals.every(d => /push/i.test(d.computed.transferDisplay || ''))) {
+      topPitfalls = topPitfalls.filter(p => !ordinaryPush(p));
+    }
+    const bundle = bundleSummary(deals);
+    if (bundle) {
+      const singles = deals.filter((_, i) => i !== bundle.index);
+      const risks = singles.map(d => [...d.pitfalls, ...d.servers[0].pitfalls]);
+      for (const p of risks[0]) {
+        if (risks.every(list => list.includes(p))) topPitfalls.push(p);
+      }
+      const pack = deals[bundle.index];
+      const individual = new Set(risks.flat());
+      pack.pitfalls = pack.pitfalls.filter(p => !individual.has(p));
+      for (const s of pack.servers) s.pitfalls = s.pitfalls.filter(p => !individual.has(p));
+    }
+    const disputedDates = deals.flatMap(d => d.servers.map(s => s.computed.expiryConflict)).filter(Boolean);
+    const repeatsDates = p => /到期/.test(p) && disputedDates.some(pair =>
+      pair.split(' / ').every(date => p.replace(/[-/.年月]/g, '').includes(date.replace(/-/g, '').slice(2))));
+    const distinctRisks = list => {
+      const key = s => s.replace(/存在|\s/g, '').toLowerCase();
+      return [...new Set(list)].filter(p => !repeatsDates(p) && !list.some(q => {
+        const a = key(p), b = key(q);
+        if (a.length < 4 || b.length <= a.length) return false;
+        if (b.startsWith(a) && /^(?:[，,（(]|未|尚未|仍|已)/.test(b.slice(a.length))) return true;
+        // A detailed version may expand a short risk with the same topic and outcome.
+        const [topic, detail] = a.split(/[，,]/);
+        return topic.length >= 4 && detail?.length >= 3 && b.split(/[，,]/)[0] === topic &&
+          b.includes(detail.slice(-3)) && a.split(/[，,]/).length === 2;
+      }));
+    };
+    topPitfalls = distinctRisks(topPitfalls);
+    for (const d of deals) {
+      d.pitfalls = distinctRisks(d.pitfalls);
+      for (const s of d.servers) s.pitfalls = distinctRisks(s.pitfalls);
+    }
     // Deduplicate: never repeat a top-level pitfall on individual deals/servers;
     // on single-deal single-server posts, merge all pitfalls into one unified bottom bar.
     let fioWarning = null;
     if (deals.length === 1 && deals[0].servers.length === 1) {
-      topPitfalls = Array.from(new Set([...topPitfalls, ...deals[0].pitfalls, ...deals[0].servers[0].pitfalls]));
+      topPitfalls = distinctRisks([...topPitfalls, ...deals[0].pitfalls, ...deals[0].servers[0].pitfalls]);
       if (isSingleDealPost && data.is_trade_post !== false) {
         fioWarning = diskWarning(externalSources?.nqFio, deals[0], postText);
         if (fioWarning) {
@@ -4960,11 +5085,11 @@
       deals[0].pitfalls = [];
       deals[0].servers[0].pitfalls = [];
     } else {
-      const topSet = new Set(topPitfalls);
+      const covered = (p, parent) => parent.includes(p) || !distinctRisks([p, ...parent]).includes(p);
       deals.forEach((d) => {
-        d.pitfalls = d.pitfalls.filter((p) => !topSet.has(p));
+        d.pitfalls = d.pitfalls.filter((p) => !covered(p, topPitfalls));
         d.servers.forEach((s) => {
-          s.pitfalls = s.pitfalls.filter((p) => !topSet.has(p));
+          s.pitfalls = s.pitfalls.filter((p) => !covered(p, [...topPitfalls, ...d.pitfalls]));
         });
       });
     }
@@ -4999,10 +5124,11 @@
       hasMixedTradeTypes,
       tradeStatus,
       soldStatusLabel: leadingRentDone ? '已租' : formatSoldStatusLabel(tradeType),
-      transferMethod: topTransferMethod,
+      transferMethod: isSingleDealPost ? deals[0].computed.effectiveTransferMethod : topTransferMethod,
       pushFeeStatus: isSingleDealPost ? deals[0].computed.pushFeeStatus : topPushFeeStatus,
       transferDisplay: isSingleDealPost ? deals[0].computed.transferDisplay : formatTransferDisplay(topTransferMethod, topPushFeeStatus, null, null, null),
       sourceLabels,
+      bundle,
       requirements,
       pitfalls: topPitfalls,
       fioWarning,
@@ -5040,14 +5166,15 @@
 - IP 用结构化枚举：ip_flags 仅选有依据的标签（普通单IPv4省略，不填“质量未知”）；ip_risk 按实测库评级填 low(全低)/medium(最高中风险)/mixed_high(部分库高风险另含低风险)/high(普遍高风险或黑名单)/unknown(无实测或未知)。ip_note 仅填稀缺特征（如特殊IP段、25口开放）。
 - 解锁用结构化枚举：仅在有实测报告、截图或明确要求时填 unlock_platforms（IPv4优先，主流全解填 全解锁，否则列已解锁核心平台 NF/D+/TT/GPT/YT/Claude），禁止写“部分解锁”。无证据留空数组。求购条件勿标“卖家称”。
 - 社区机型库仅作参考，原帖已写明套餐价格或规格且与机型库不符时严禁套用机型库参数。仅在提供 web_search 且原帖、报告及机型库仍缺该型号规格或线路时，按厂商和具体型号查询。不确定留空。
-- 区分原邮、改邮、安全邮箱交付、NS邮箱Push、官方Push。pitfalls 仅收录本项有证据的风险短语，如预售未交付、硬盘性能差、欠费、需实名、交付限制。排除已在 ip_flags 展示的被墙/送中、站方通用提示、无 PayPal 记录、常规费用、溢价评价、未知参数及其他商品风险。
+- 论坛邮箱转移或推送填 NS邮箱Push，区别于商家官方Push；邮箱随账号转让填邮箱转让。交付方式仅填 transfer_method。requirements 仅留交易条件，勿把机器功能或比较对象的限制当条件。宿主机节点名不填 IP。pitfalls 仅收有证据的风险，通用风险只写顶层一次，排除已展示的 IP 风险、普通交付方式、站方通用提示、无 PayPal 记录、常规费用、溢价评价、未知参数及其他商品风险。
+- 同一批机器既能单卖又能打包时分别保留单价和整包价，同机复用相同的 label、配置和账期。后台到期日与卖家估计冲突时保留两日期供核实。账单日期不能当作到期日。
 
 按以下结构输出
 {
   "is_trade_post": true,
   "trade_type": "sell | buy | rent | exchange | group_buy | other",
   "trade_status": "active | trading | sold | closed | unknown",
-  "transfer_method": "NS邮箱Push | 官方Push | 原邮 | 改邮 | 安全邮箱交付 | 账密交付 | null",
+  "transfer_method": "NS邮箱Push | 官方Push | 邮箱转让 | 原邮 | 改邮 | 安全邮箱交付 | 账密交付 | null",
   "push_fee_status": "included | buyer_pays | split | none | unknown",
   "pitfalls": [],
   "escrow": { "mentioned": false, "fee_payer": "buyer | seller | split | unknown", "custom_fee_cny": null, "custom_rate": null, "note": null },
@@ -7268,7 +7395,7 @@
       return details;
     }
 
-    function renderDeal(deal, dealIdx, totalDeals, fallbackTradeType, inlineTransferMethod = null, showDealTradeBadge = false) {
+    function renderDeal(deal, dealIdx, totalDeals, fallbackTradeType, inlineTransferMethod = null, showDealTradeBadge = false, bundle = null) {
       const c = deal.computed;
       const effectiveTradeType = deal.tradeType || fallbackTradeType;
       const isBuy = effectiveTradeType === 'buy';
@@ -7406,7 +7533,7 @@
         `);
       }
 
-      if (c.renewDisplay && !rentMergedWithRenew) {
+      if (!bundle && c.renewDisplay && !rentMergedWithRenew) {
         metricParts.push(`
           <div class="metric">
             <span class="metric-k">${escapeHtml(c.renewDisplay.cycleLabel)}</span>
@@ -7436,7 +7563,7 @@
       else if (deal.status === 'trading' && totalDeals > 1) subBadges.push('<span class="tag tag-amber">交易中</span>');
       const bundleBadgeCount = Math.max(deal.servers.length, c.residualTotalCount || 0);
       if (c.isAlternatives && deal.servers.length > 1) subBadges.push(`<span class="tag">候选 ${deal.servers.length} 款</span>`);
-      else if (c.isBundled && bundleBadgeCount > 1) subBadges.push(`<span class="tag">打包 ${bundleBadgeCount} 台</span>`);
+      else if (!bundle && c.isBundled && bundleBadgeCount > 1) subBadges.push(`<span class="tag">打包 ${bundleBadgeCount} 台</span>`);
       const subTitle = deal.title || (totalDeals > 1 ? `#${dealIdx + 1} ${deal.servers[0]?.label || '机器'}` : '');
 
       // Avoid repeating identical provider under every server in a same-vendor multi-server deal,
@@ -7456,7 +7583,14 @@
       }
       let hoistedBilling = '';
 
-      const serversHtml = deal.servers
+      if (bundle) {
+        const saving = bundle.saving > 0 ? '，省 ' + formatMoney(bundle.saving) : '';
+        const transfer = inlineTransferMethod ? ' · ' + inlineTransferMethod : '';
+        metricParts.push('<span class="metric-sub">' + escapeHtml('单买合计 ' + formatMoney(bundle.sum) + saving + transfer) + '</span>');
+        const notes = new Set(deal.servers.flatMap(s => [...s.pitfalls, ...s.requirements]));
+        if (notes.size) metricParts.push('<span class="tag">' + escapeHtml([...notes].join(' · ')) + '</span>');
+      }
+      const serversHtml = bundle ? '' : deal.servers
         .map((s, sIdx) => {
           const sc = s.computed;
           const sp = s.specs;
@@ -7576,7 +7710,7 @@
 
       return `
         <div class="deal ${isSold && totalDeals > 1 ? 'is-sold' : ''}">
-          ${showSubhead && (subTitle || subRightHtml) ? `<div class="deal-subhead"><span>${escapeHtml(subTitle)}</span><div class="bar-right">${subRightHtml}</div></div>` : ''}
+          ${showSubhead && (subTitle || subRightHtml) ? `<div class="deal-subhead"><span>${escapeHtml(bundle ? "打包购买" : subTitle)}</span><div class="bar-right">${subRightHtml}</div></div>` : ''}
           ${metricParts.length ? `<div class="metrics">${metricParts.join('')}</div>` : ''}
           ${serversHtml ? `<div class="servers">${serversHtml}</div>` : ''}
           ${multiServerDealPitfalls}
@@ -7756,7 +7890,10 @@
         tags.push('<span class="tag">已关闭</span>');
       }
       const bits = [];
-      if (ev.deals.length > 1) {
+      if (ev.bundle) {
+        bits.push('共 ' + (ev.deals.length - 1) + ' 台', '打包 ' + formatMoney(ev.deals[ev.bundle.index].computed.askingTotalCny));
+        bits.push('单出 ' + ev.deals.filter((_,i) => i !== ev.bundle.index).map(d => formatMoney(d.computed.askingTotalCny)).join(' / '));
+      } else if (ev.deals.length > 1) {
         bits.push(`共 ${ev.deals.length} 项`);
         const names = ev.deals.slice(0, 3).map((d) => `${d.servers[0]?.label || d.title || '机器'}${d.status === 'sold' ? `(${ev.soldStatusLabel === '已租' ? '已租' : formatSoldStatusLabel(d.tradeType || ev.tradeType)})` : ''}`);
         bits.push(names.join(' / ') + (ev.deals.length > 3 ? '…' : ''));
@@ -7824,7 +7961,8 @@
           const typeCls = type === 'buy' ? 'tag-green' : 'tag-blue';
           headTags.push(`<span class="tag ${typeCls}">${escapeHtml(TRADE_TYPE_LABELS[type])}</span>`);
         }
-        if (ev.deals.length > 1) headTags.push(`<span class="tag">共 ${ev.deals.length} 项</span>`);
+        if (ev.bundle) headTags.push('<span class="tag">共 ' + (ev.deals.length - 1) + ' 台 · 可单出或打包</span>');
+        else if (ev.deals.length > 1) headTags.push(`<span class="tag">共 ${ev.deals.length} 项</span>`);
         const showHeadSold = ev.tradeStatus === 'sold' && (ev.deals.length <= 1 || !ev.deals.some(d => d.status === 'sold'));
         if (showHeadSold) {
           headTags.push(`<span class="tag tag-red">${ev.soldStatusLabel || formatSoldStatusLabel(ev.tradeType)}</span>`);
@@ -7866,7 +8004,7 @@
               <div class="tags">${headTags.join('')}</div>
               ${renderActions()}
             </div>
-            ${ev.deals.map((d, idx) => renderDeal(d, idx, ev.deals.length, ev.tradeType, headTransfer ? null : d.computed.transferDisplay, ev.hasMixedTradeTypes)).join('') || '<div class="servers" style="color:var(--text-3);">未识别到具体服务器交易信息</div>'}
+            ${ev.deals.map((d, idx) => renderDeal(d, idx, ev.deals.length, ev.tradeType, headTransfer ? null : d.computed.transferDisplay, ev.hasMixedTradeTypes, idx === ev.bundle?.index ? ev.bundle : null)).join('') || '<div class="servers" style="color:var(--text-3);">未识别到具体服务器交易信息</div>'}
             ${footerHtml}
           </div>
         `;

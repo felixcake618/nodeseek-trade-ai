@@ -6011,3 +6011,78 @@ test('negated email changes retain independent delivery options', () => {
   assert.equal(api.normalizeTransferMethod('改邮','其他机器不能改邮',false),'改邮');
   assert.equal(api.normalizeTransferMethod('改邮','可改邮',true),'改邮');
 });
+
+function evaluateOffers(deals, postText, fields = {}, context = {}) {
+  return api.evaluateTradeAnalysis({ trade_type: 'sell', deals, ...fields },
+    '2026-12-16', FX, '', { postText, ...context });
+}
+
+test('forum email Push appears once even when screenshot terms contradict generic Push', () => {
+  const deal = { transfer_method: '官方Push', requirements: ['论坛邮箱PUSH', '限老用户'],
+    servers: [{ pitfalls: ['NS邮箱Push', '需实名'] }], pitfalls: ['论坛邮箱Push'] };
+  const ev = evaluateOffers([deal], '明盘', { pitfalls: ['论坛邮箱Push'] }, { imageCount: 1 });
+  assert.equal(ev.transferMethod, 'NS邮箱Push');
+  assert.equal(ev.deals[0].computed.transferDisplay, 'NS邮箱Push');
+  assert.deepEqual(ev.pitfalls, ['需实名']);
+  assert.deepEqual(ev.deals[0].requirements, ['限老用户']);
+});
+
+test('forum Push evidence is scoped and does not erase fees or an explicit denial', () => {
+  const deal = { transfer_method: '官方Push', push_fee_status: 'buyer_pays', servers: [{}] };
+  const single = text => evaluateOffers([deal], text).deals[0].computed.transferDisplay;
+  assert.match(single('明盘，论坛邮箱 PUSH'), /^NS邮箱Push.*不包Push/);
+  assert.match(single('不支持论坛邮箱Push，官方Push'), /^官方Push/);
+  const ev = evaluateOffers([{ ...deal, requirements: ['论坛邮箱Push'] }, deal], '两款分别出售');
+  assert.match(ev.deals[0].computed.transferDisplay, /^NS邮箱Push/);
+  assert.match(ev.deals[1].computed.transferDisplay, /^官方Push/);
+});
+
+test('transferring a mailbox differs from rebinding it, and host node names are not IP quality', () => {
+  const deal = { transfer_method: '改邮', servers: [{ specs: { ip_note: 'AMS-BLUE-7', ip_flags: ['原生IP'] } }] };
+  const ev = evaluateOffers([deal], '带邮箱转让');
+  assert.equal(ev.transferMethod, '邮箱转让');
+  assert.doesNotMatch(JSON.stringify(ev.deals[0].servers[0].specs), /AMS-BLUE/);
+  assert.match(JSON.stringify(ev.deals[0].servers[0].specs), /原生IP/);
+  assert.equal(evaluateOffers([deal], '不带邮箱转让，可改邮').transferMethod, '改邮');
+});
+
+test('pack summaries require a unique one-to-one match and preserve individual risks', () => {
+  const a = { label: '机器甲', pitfalls: ['硬盘通病'] }, b = { label: '机器乙', pitfalls: ['硬盘通病'] };
+  const offer = (amount, ...servers) => ({ servers, is_bundled: servers.length > 1,
+    pricing: { price_mode: 'total', amount, currency: 'CNY' }, pitfalls: ['硬盘通病未改善'] });
+  const first = offer(56, a);
+  first.pitfalls.push('续费待核实');
+  const ev = evaluateOffers([first, offer(93, b), offer(130, b, a)], '可单卖或打包');
+  assert.deepEqual(ev.bundle, { index: 2, sum: 149, saving: 19 });
+  assert.deepEqual(ev.pitfalls, ['硬盘通病未改善']);
+  assert.deepEqual(ev.deals[0].pitfalls, ['续费待核实']);
+  assert.ok(ev.deals.every(d => d.servers.every(s => s.pitfalls.length === 0)));
+  assert.equal(evaluateOffers([first, offer(93, b), offer(130, a, a)], '打包').bundle, null);
+  assert.equal(evaluateOffers([first, offer(93, b), offer(130, a, { ...b, label: '另一台' })], '打包').bundle, null);
+});
+
+test('conflicting panel and estimated expiry suppress prorating even with remaining days', () => {
+  const billing = { renew_price: 48, currency: 'USD', cycle: 'annual', price_source: 'post',
+    expire_date: '2027-02-12', remaining_days: 58 };
+  const deal = { servers: [{ billing }], pricing: { price_mode: 'total', amount: 87, currency: 'CNY' } };
+  const ev = evaluateOffers([deal], '面板显示261220到期，实际应该是270212到期');
+  assert.equal(ev.deals[0].servers[0].computed.expiryConflict, '2026-12-20 / 2027-02-12');
+  assert.equal(ev.deals[0].computed.residualCny, null);
+  assert.equal(ev.deals[0].computed.premiumCny, null);
+  assert.ok(evaluateOffers([deal], '面板显示270212到期').deals[0].computed.residualCny > 0);
+});
+
+test('image renewal requires an actual image, identifiable period and machine', () => {
+  const billing = { renew_price: 4, currency: 'USD', cycle: 'monthly', price_source: 'image', expire_date: '2027-01-12' };
+  const run = imageCount => evaluateOffers([{ pricing: { price_mode: 'total', amount: 75, currency: 'CNY' }, servers: [{ billing }] }], '明盘', {}, { imageCount }).deals[0].computed;
+  assert.equal(run(0).residualCny, null);
+  assert.ok(run(1).residualCny > 0);
+  billing.cycle = 'unknown';
+  assert.equal(run(1).residualCny, null);
+});
+
+test('shared risk keeps the detailed outcome while unrelated restrictions survive', () => {
+  const ev = evaluateOffers([{ servers: [{ pitfalls: ['硬盘通病'] }], pitfalls: ['硬盘通病，售后未改善', '仅限实名用户'] }],
+    '卖家说明', { pitfalls: ['硬盘存在通病，换节点仍未改善，已申请补偿'] });
+  assert.deepEqual(ev.pitfalls, ['硬盘存在通病，换节点仍未改善，已申请补偿', '仅限实名用户']);
+});

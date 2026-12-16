@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Nodeseek交易助手
 // @namespace    https://github.com/nodeseek-trade-ai
-// @version      0.11.2
+// @version      0.11.3
 // @description  按需分析 NodeSeek 交易帖正文、截图、楼主回复和测评报告，在帖内展示报价、续费、剩余价值、溢折价及过户条件。需自备 AI API Key。
 // @homepageURL  https://github.com/felixcake618/nodeseek-trade-ai
 // @supportURL   https://github.com/felixcake618/nodeseek-trade-ai/issues
@@ -504,28 +504,125 @@
     return { nq: nq.slice(0, 3), tq: tq.slice(0, 3), checkplace: checkplace.slice(0, 3) };
   }
 
-  /**
-   * Compact a raw NodeQuality plain-text report into a token-efficient high-signal excerpt.
-   */
-  function compactNqReportText(rawText) {
-    if (!rawText || typeof rawText !== 'string') return '';
-    const lines = rawText
+  // Short sections give their unused space to longer sections, in original order.
+  function fitReportSections(parts, limit, compact = truncateText) {
+    const result = [];
+    let left = limit - Math.max(0, parts.length - 1);
+    const order = parts.map((text, i) => ({ text, i })).sort((a, b) => a.text.length - b.text.length);
+    order.forEach(({ text, i }, n) => {
+      const size = Math.max(0, Math.floor(left / (order.length - n)));
+      result[i] = text.length <= size ? text : compact(text, size);
+      left -= result[i].length;
+    });
+    return result.filter(Boolean).join('\n');
+  }
+
+  const NQ_HEADING = /(?=^[^\n：:]{1,16}体检报告[：:])/m;
+
+  function nqReportLines(rawText) {
+    if (!rawText || typeof rawText !== 'string') return [];
+    return rawText
       .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
       .replace(/\r\n?|\n,/g, '\n')
       .split('\n')
-      .map((l) => l.trim())
+      .map((l) => l.replace(/[\u2800-\u28ff]+/g, ' ').trim().replace(/[ \t]+/g, ' '))
       .filter((l) => {
         if (!l) return false;
         if (/^[#+=*-]{8,}$/.test(l)) return false;
         if (/^bash <\(curl|^https:\/\/github\.com\/|^今日.*检测量|^频道:|^报告链接：/.test(l)) return false;
         return true;
       });
-    // Keep both IP families together even if a long hardware benchmark precedes them.
-    const text = lines.join('\n');
-    if (text.length <= 6500) return text;
-    const sections = text.split(/(?=^[^\n]{1,16}体检报告[：:])/m);
-    const isIp = section => /^IP质量体检报告/.test(section);
-    return truncateText([...sections.filter(isIp), ...sections.filter(s => !isIp(s))].join('\n'), 6500);
+  }
+
+  const STORAGE_DISK = /HDD\b|机械(?:硬)?盘|大盘鸡|存储型/i;
+
+  function parseNqFio(rawText) {
+    const lines = nqReportLines(rawText);
+    const headers = lines.filter(line => /^fio测试\s*[：:]/i.test(line));
+    if (headers.length !== 1 || lines.some(line => /^(?:硬盘|测试设备)[：:]/.test(line) &&
+        (STORAGE_DISK.test(line) || /数量\s*(?!1\b)\d+/.test(line)))) return null;
+
+    const i = lines.indexOf(headers[0]);
+    const columns = headers[0].split(/[：:]/)[1].split('||').map(c => c.trim().split(/\s+/)[0].toUpperCase());
+    const read = lines[i + 1]?.match(/^读取\s*[：:](.+)/)?.[1].split('||');
+    const write = lines[i + 2]?.match(/^写入\s*[：:](.+)/)?.[1].split('||');
+    if (read?.length !== columns.length || write?.length !== columns.length) return null;
+    // Use throughput, never the adjacent IOPS or a higher queue depth.
+    function speed(row, name) {
+      const cell = row[columns.indexOf(name)];
+      const m = cell?.match(/^\s*(\d+(?:\.\d+)?)\s*([KMG])B\/s(?:\s|$)/);
+      return m ? Number(m[1]) * ({ K: 0.001, M: 1, G: 1000 })[m[2]] : null;
+    }
+    const fio = {
+      seqRead: speed(read, 'SEQ1M/Q1'), seqWrite: speed(write, 'SEQ1M/Q1'),
+      randRead: speed(read, 'RND4K/Q1'), randWrite: speed(write, 'RND4K/Q1'),
+    };
+    return Object.values(fio).every(n => Number.isFinite(n) && n > 0) ? fio : null;
+  }
+
+  function diskWarning(fio, deal, postText) {
+    if (!fio || !['sell', 'rent'].includes(deal.tradeType) || deal.computed.quantity > 1) return null;
+    const server = deal.servers[0];
+    if (STORAGE_DISK.test([postText, server.label, server.planName, server.specs.disk].join(' '))) return null;
+    const { seqRead, seqWrite, randRead, randWrite } = fio;
+    if (![seqRead, seqWrite, randRead, randWrite].every(n => Number.isFinite(n) && n > 0)) return null;
+    const seq = Math.max(seqRead, seqWrite);
+    if (seq > 100) return null;
+    const severe = seq <= 60 && Math.max(randRead, randWrite) <= 10;
+    const label = severe ? '钻石盘' : '硬盘性能偏低';
+    return { severe, text: label + '（NQ 顺读/写 ' + seqRead + '/' + seqWrite + ' MB/s）' };
+  }
+
+  function compactNqReportText(rawText) {
+    const lines = nqReportLines(rawText);
+    // Detailed NextTrace hops repeat the carrier summary for every city.
+    const sections = lines.filter(line => !/^(?:\d+(?:-\d+)?\s+[\d.]+ms|地理路径[：:])/.test(line))
+      .join('\n').split(NQ_HEADING).map(s => s.trim()).filter(Boolean);
+    // Share the budget first between reports, then between their tests.
+    return fitReportSections(sections, 6500, (section, size) => {
+      const groups = section.split(/(?=^[一二三四五六七八九十]+、)/m).map(s => s.trim());
+      const important = groups.slice(1).filter(s => /、.*(?:三网回程|解锁检测)/.test(s));
+      if (important.length) {
+        const rest = groups.slice(1).filter(s => !important.includes(s));
+        const priority = [groups[0], ...important].join('\n');
+        if (priority.length < size) return [priority, fitReportSections(rest, size - priority.length - 1)].join('\n').trim();
+      }
+      return fitReportSections(groups, size);
+    });
+  }
+
+  function summarizeTqTable(title, table) {
+    const carriers = ['电信', '联通', '移动'];
+    const summarize = rows => carriers.map((name, i) => {
+      const counts = new Map();
+      const delays = [];
+      for (const row of rows) {
+        const [path, delay] = row[i];
+        counts.set(path, (counts.get(path) || 0) + 1);
+        if (delay >= 0) delays.push(delay);
+      }
+      const paths = [...counts].sort((a, b) => b[1] - a[1]).map(([path, n]) => path + '×' + n);
+      const range = delays.length ? ' ' + Math.min(...delays) + '–' + Math.max(...delays) + 'ms' : '';
+      return name + '：' + paths.join('/') + range;
+    }).join(' ');
+
+    table = table.replace(/\bCN2 GIA\b/gi, 'CN2GIA');
+    const udp = table.match(/三网概览 IPv4 IPv6 \/ 电信 联通 移动 电信 联通 移动 (.+)/);
+    if (udp) {
+      const rows = udp[1].split('/').map(row => row.trim()).filter(Boolean).map(row => row.split(' '));
+      if (rows.length && rows.every(row => row.length === 7)) return [4, 6].map((v, i) => 'UDP回程 IPv' + v + ' ' +
+        summarize(rows.map(row => row.slice(1 + 3 * i, 4 + 3 * i).map(path => [path]))));
+    }
+    const [stats, data] = table.split(/三网概览 电信 \/ 联通 \/ 移动 /);
+    if (data) {
+      const cell = /(\S+) (-?\d+(?:\.\d+)?)ms \d+(?:\.\d+)?%/.source;
+      const rowPattern = new RegExp([cell, cell, cell].join(' / '), 'g');
+      const rows = [...data.matchAll(rowPattern)].map(m => [1, 3, 5].map(i => [m[i], Number(m[i + 1])]));
+      if (rows.length && rows.length * 2 === data.split('/').length - 1) {
+        return [title + ' ' + stats + '三网概览 ' + summarize(rows)];
+      }
+    }
+    return [title + ' ' + table];
   }
 
   /**
@@ -542,7 +639,16 @@
       .replace(/&nbsp;/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
-    return truncateText(stripped, 4500);
+    const headings = [...stripped.matchAll(/(?:IPv[46](?:大包)?|UDP)回程(?=\s*(?:统计摘要|三网概览))/gi)];
+    if (!headings.length) return truncateText(stripped, 4500);
+    const sections = headings.flatMap((m, i) => {
+      const table = stripped.slice(m.index + m[0].length, headings[i + 1]?.index)
+        .split(/●|报告时间[：:]|TcpQuality--/)[0].trim();
+      return summarizeTqTable(m[0], table);
+    });
+    const node = stripped.slice(0, headings[0].index).match(/节点 AS\d+[^#]{0,100}$/)?.[0];
+    if (node) sections.unshift(node.trim());
+    return fitReportSections(sections, 4500);
   }
 
   /**
@@ -1074,16 +1180,31 @@
     return ROUTE_SIGNALS.filter(([re]) => re.test(text)).map(([, tag]) => tag);
   }
 
+  function reportRouteGroups(type, text) {
+    if (type === 'TQ') return text.split(/(?=(?:IPv[46](?:大包)?|UDP)回程)/i)
+      .filter(group => !/UDP回程\s+三网概览\s+IPv4\s+IPv6/i.test(group));
+    return text.split(NQ_HEADING).flatMap(section => {
+      if (/^(?:IP|硬件)质量体检报告/.test(section)) return [];
+      const lines = section.split('\n');
+      const heading = lines.find(line => /回程|去程|路由/.test(line));
+      const protocols = [/\bTCP\s*[：:]/i, /\bUDP\s*[：:]/i].map(re => lines.filter(line => re.test(line)));
+      if (!heading || !protocols.some(rows => rows.length)) return [section];
+      return protocols.filter(rows => rows.length).map(rows => (rows.includes(heading) ? rows : [heading, ...rows]).join('\n'));
+    });
+  }
+
   function reportRouteEvidence(reports) {
     const paths = [];
     for (const { type, text, url } of reports) {
       if (!['NQ', 'TQ'].includes(type)) continue;
       if (url && !(type === 'TQ' ? /^https?:\/\/(?:www\.)?tcpquality\.(?:org|ibsgss\.uk)\/r\//i
         : /^https?:\/\/(?:www\.)?nodequality\.(?:com|org)\/r\//i).test(url)) continue;
-      const sections = String(text).match(/(?:三网概览|回程|去程|路由|traceroute|(?:电信|联通|移动)\s*(?:线路|[→:：]))[^#]{0,600}/gi) || [];
-      const usable = sections.filter(s => !/失败|不支持|暂无|未检测|超时|未知|无数据|无结果|卖家称|非\s*(?:cn2|9929)/i.test(s));
-      const tags = routeSignals(usable.join('\n'));
-      if (tags.length) paths.push(tags);
+      for (const group of reportRouteGroups(type, String(text))) {
+        const sections = group.match(/(?:三网概览|回程|去程|路由|traceroute|(?:电信|联通|移动)\s*(?:线路|[→:：]))[^#]{0,600}/gi) || [];
+        const usable = sections.filter(s => !/失败|不支持|暂无|未检测|超时|未知|无数据|无结果|卖家称|非\s*(?:cn2|9929)/i.test(s));
+        const tags = routeSignals(usable.join('\n'));
+        if (tags.length) paths.push(tags);
+      }
     }
     return paths;
   }
@@ -4825,8 +4946,17 @@
 
     // Deduplicate: never repeat a top-level pitfall on individual deals/servers;
     // on single-deal single-server posts, merge all pitfalls into one unified bottom bar.
+    let fioWarning = null;
     if (deals.length === 1 && deals[0].servers.length === 1) {
       topPitfalls = Array.from(new Set([...topPitfalls, ...deals[0].pitfalls, ...deals[0].servers[0].pitfalls]));
+      if (isSingleDealPost && data.is_trade_post !== false) {
+        fioWarning = diskWarning(externalSources?.nqFio, deals[0], postText);
+        if (fioWarning) {
+          const duplicate = /^(?:默认)?(?:钻石盘|石头盘|(?:磁盘|硬盘)(?:性能|读写|IO)(?:差|低|偏低|较差|较低|慢))(?:[（(].*?[）)])?$/i;
+          topPitfalls = topPitfalls.filter(p => !duplicate.test(p));
+          topPitfalls.push(fioWarning.text);
+        }
+      }
       deals[0].pitfalls = [];
       deals[0].servers[0].pitfalls = [];
     } else {
@@ -4875,6 +5005,7 @@
       sourceLabels,
       requirements,
       pitfalls: topPitfalls,
+      fioWarning,
       deals,
       refDateStr,
     };
@@ -5042,6 +5173,7 @@
     }
 
     if (Array.isArray(reportTexts) && reportTexts.length > 0) {
+      lines.push('分开读取 IPv4、IPv6 及 TCP、UDP，线路优先概括 IPv4 常规回程，不拼接跨测试的标签，不用少数节点代表三网。解锁按同一地址族核对。');
       reportTexts.forEach((rep) => {
         lines.push('', `=== 附带 ${rep.type} 实测报告 (${rep.url}) ===`, rep.text);
       });
@@ -5243,6 +5375,7 @@
       formatSoldStatusLabel,
       extractReportUrls,
       compactNqReportText,
+      parseNqFio,
       compactTqHtmlReport,
       compactCheckPlaceSvgReport,
       extractUnaccountedBalanceHints,
@@ -5510,16 +5643,20 @@
     let dirty = false;
 
     for (const item of list) {
-      if (!forceRefresh && cache[item.url] && now - (cache[item.url].fetchedAt || 0) < CATALOG_TTL_MS && cache[item.url].text) {
-        out.push({ type: item.type, url: item.url, text: cache[item.url].text });
+      const format = item.type === 'Check.Place' ? 1 : item.type === 'NQ' ? 3 : 2;
+      const cached = cache[item.url];
+      if (!forceRefresh && cached?.text && (cached.format || 1) === format && now - cached.fetchedAt < CATALOG_TTL_MS) {
+        out.push({ type: item.type, url: item.url, text: cached.text, fio: cached.fio });
         continue;
       }
 
       if (onProgress) onProgress(`读取 ${item.type} 测评报告…`);
       let compacted = '';
+      let fio;
       try {
         if (item.type === 'NQ') {
           const raw = await fetchNqReportViaBgTab(item.url);
+          fio = parseNqFio(raw);
           compacted = compactNqReportText(raw);
         } else if (item.type === 'TQ') {
           const res = await gmRequest({ url: item.url, timeout: 10000 });
@@ -5535,9 +5672,9 @@
       } catch (_) {}
 
       if (compacted) {
-        cache[item.url] = { text: compacted, fetchedAt: now };
+        cache[item.url] = { text: compacted, fetchedAt: now, format, fio };
         dirty = true;
-        out.push({ type: item.type, url: item.url, text: compacted });
+        out.push({ type: item.type, url: item.url, text: compacted, fio });
       }
     }
 
@@ -7037,6 +7174,8 @@
         const latestNotice = post.siteNotice || extractNodeSeekPost().siteNotice;
         const savedSources = {
           routeEvidence,
+          // Count links, not successful fetches: a failed second report is still ambiguous.
+          nqFio: post.reportUrls.nq.length === 1 ? reportTexts.find(r => r.type === 'NQ')?.fio : null,
           catalogStats: catalog.stats,
           catalogRoutes: catalogRecords.map(r => routeSignals(r.model)).filter(tags => tags.length),
           searched: Boolean(meta.searchQueries?.length),
@@ -7713,7 +7852,10 @@
         const footerHtml = ev.pitfalls.length
           ? `<div class="panel-pitfalls">
                <span class="pitfall-label">${SVG_ICONS.alert}坑点</span>
-               ${ev.pitfalls.map((p) => `<span class="tag tag-red">${escapeHtml(p)}</span>`).join('')}
+               ${ev.pitfalls.map((p) => {
+                 const tone = ev.fioWarning?.text === p && !ev.fioWarning.severe ? 'tag-amber' : 'tag-red';
+                 return `<span class="tag ${tone}">${escapeHtml(p)}</span>`;
+               }).join('')}
                ${disclaimerHtml}
              </div>`
           : `<div class="panel-foot">${disclaimerHtml}</div>`;

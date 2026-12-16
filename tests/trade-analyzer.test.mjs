@@ -5665,6 +5665,106 @@ test('missing dimensions drive search hints even for long posts with IP-only rep
   assert.doesNotMatch(api.buildUserPrompt(post,'2026-12-15',[],ip,[]),/web_search/);
 });
 
+test('TQ summarizes full carrier tables, preserves loss and retransmission, and splits dual-stack UDP', () => {
+  const table = '三网概览 电信 / 联通 / 移动 ';
+  const text = api.compactTqHtmlReport([
+    '<nav>IPv4回程 IPv4大包回程 IPv6回程 UDP回程</nav>',
+    '<section>IPv4回程 统计摘要：零丢包 90 ' + table + '甲 CN2GIA 30ms 0% / CN2GIA 40ms 0% / CN2GIA 56ms 0% '.repeat(100),
+    '乙 CN2GIA 45ms 0% / CN2GIA -1ms 100% / CMI 67ms 2% ● 图例：失败</section>',
+    '<section>IPv4大包回程 统计摘要：零重传 3 ' + table + '甲 9929 51ms 0% / 9929 41ms 0% / 9929 60ms 0%</section>',
+    '<section>IPv6回程 统计摘要：零丢包 3 ' + table + '甲 163 51ms 0% / 4837 41ms 0% / CMI 60ms 0%</section>',
+    '<section>UDP回程 三网概览 IPv4 IPv6 / 电信 联通 移动 电信 联通 移动 甲 CMIN2 CMIN2 CMIN2 IIJ IIJ IIJ / 报告时间：今天</section>',
+  ].join(''));
+  assert.ok(text.length <= 4500);
+  assert.match(text, /IPv4回程 .*电信：CN2GIA×101 30–45ms .*移动：CN2GIA×100\/CMI×1/);
+  assert.match(text, /IPv4大包回程 .*零重传/);
+  assert.doesNotMatch(text, /-1ms|图例/);
+  assert.match(text, /UDP回程 IPv4 .*CMIN2.*\nUDP回程 IPv6 .*IIJ/);
+  const reports = [{type:'TQ',text}];
+  assert.deepEqual(api.reportRouteEvidence(reports), [['CN2 GIA','CMI'],['9929'],['4837','CMI','163'],['CMIN2'],['IIJ']]);
+  const mixed = routeTestCard('VPS',{route_tags:['CN2 GIA','9929','CMIN2'],route_source:'report'},reports);
+  assert.notEqual(mixed.routeSource,'report');
+  assert.ok(api.buildUserPrompt({title:'VPS'},'2026-12-16',[],reports).includes(text));
+});
+
+test('TQ preserves unfamiliar tables without certifying mixed UDP columns', () => {
+  const text = api.compactTqHtmlReport('IPv4回程 三网概览 ' + '延迟 '.repeat(2000) +
+    'UDP回程 三网概览 IPv4 IPv6 / 电信 联通 移动 电信 联通 移动 新格式 9929 CMIN2');
+  assert.ok(text.length <= 4500);
+  assert.match(text,/UDP回程.*新格式/);
+  assert.deepEqual(api.reportRouteEvidence([{type:'TQ',text}]),[]);
+});
+
+test('NQ budgets late hardware, unlock and return sections independently by family and protocol', () => {
+  const text = api.compactNqReportText([
+    '硬件质量体检报告：IPv4', '三、CPU测评', 'CPU：测试 ' + '跑分'.repeat(5000), '六、硬盘测评', '硬盘：容量 32G',
+    'IP质量体检报告：IPv4', '四、风险因子', '明细'.repeat(5000), '五、流媒体解锁检测', '服务商： NF', '状态： 解锁',
+    'IP质量体检报告：IPv6', '五、流媒体解锁检测', '服务商： NF', '状态： 屏蔽',
+    '网络质量体检报告：IPv4', '二、本地策略', '明细'.repeat(5000), '五、三网回程路由',
+    '北京TCP：电信 CN2GIA', '北京UDP：联通 9929', '上海TCP：移动 CMIN2',
+    '网络质量体检报告：IPv6', '五、三网回程路由', '北京TCP：联通 AS4837', '北京UDP：移动 CMI',
+  ].join('\n'));
+  assert.ok(text.length <= 6500);
+  assert.match(text,/CPU：测试[\s\S]+硬盘：容量 32G/);
+  assert.match(text,/IPv4[\s\S]+状态： 解锁[\s\S]+IPv6[\s\S]+状态： 屏蔽/);
+  assert.deepEqual(api.reportRouteEvidence([{type:'NQ',text}]),[['CN2 GIA','CMIN2'],['9929'],['4837'],['CMI']]);
+});
+
+function fioSample(read = '49.7MB/s', write = '49.7MB/s', random = '5MB/s') {
+  return [
+    '硬件质量体检报告：IPv4', '六、硬盘测评', '硬盘：数量 1, 总容量 200G',
+    'Fio测试： RND4K/Q1 IOPS||RND4K/Q32 IOPS||SEQ1M/Q1 IOPS||SEQ1M/Q8 IOPS',
+    '读取： 5.38MB/s 1.4k||4.37MB/s 1.1k||' + read + ' 49||41MB/s 41',
+    '写入： ' + random + ' 1.3k||2.03MB/s 520||' + write + ' 49||41MB/s 40',
+  ].join('\r\n');
+}
+
+function fioCard(raw, deal = {}, text = '出 VPS', trade = 'sell') {
+  const sources = JSON.parse(JSON.stringify({reportTypes:['NQ'], nqFio:api.parseNqFio(raw)}));
+  return api.evaluateTradeAnalysis({trade_type:trade, deals:[{servers:[{specs:{disk:'200GB'}}], ...deal}]},
+    '2026-12-16', FX, '', {...sources, postText:text});
+}
+
+test('NQ Fio uses Q1 headers and speeds, independently of IOPS, column order and report budget', () => {
+  const table = fioSample('49700KB/s', '0.0497GB/s').replace('Fio测试', '\x1b[32mFio测试\x1b[0m');
+  const raw = '跑分\n'.repeat(3000) + table.replace(/(： )([^|\n]+)\|\|([^|\n]+)\|\|([^|\n]+)\|\|/g,'$1$4||$3||$2||');
+  assert.deepEqual(api.parseNqFio(raw), {seqRead:49.7, seqWrite:49.7, randRead:5.38, randWrite:5});
+  assert.match(fioCard(raw).pitfalls[0], /^钻石盘.*49\.7/);
+});
+
+test('NQ Fio requires both directions and separates severe and moderate slowdowns', () => {
+  assert.match(fioCard(fioSample('60MB/s','60MB/s','10MB/s')).pitfalls[0], /^钻石盘/);
+  assert.match(fioCard(fioSample('60MB/s','60MB/s','10.1MB/s')).pitfalls[0], /^硬盘性能偏低/);
+  assert.match(fioCard(fioSample('100MB/s','91MB/s')).pitfalls[0], /^硬盘性能偏低/);
+  assert.deepEqual(fioCard(fioSample('49MB/s','101MB/s')).pitfalls, []);
+  for (const bad of ['0MB/s','-1MB/s','N/A','50Mbps','40 IOPS']) {
+    assert.equal(api.parseNqFio(fioSample(bad)), null);
+  }
+  for (const raw of [fioSample().split('写入：')[0], fioSample().replace('RND4K/Q1','RND4K/Q8'),
+    fioSample() + '\n' + fioSample(), fioSample().replace('数量 1','数量 2')]) {
+    assert.equal(api.parseNqFio(raw), null);
+  }
+});
+
+test('NQ Fio avoids HDD, buy and ambiguous machines and preserves unrelated pitfalls', () => {
+  const raw = fioSample();
+  for (const text of ['出 2TB HDD', '出售机械硬盘 VPS', '出大盘鸡']) assert.deepEqual(fioCard(raw,{},text).pitfalls,[]);
+  assert.deepEqual(fioCard(raw,{servers:[{specs:{disk:'2TB HDD'}}]}).pitfalls,[]);
+  assert.deepEqual(fioCard(raw,{},'收 VPS','buy').pitfalls,[]);
+  assert.deepEqual(fioCard(raw,{servers:[{},{}]}).pitfalls,[]);
+  const deals = [{servers:[{}]}, {servers:[{}]}];
+  const multi = api.evaluateTradeAnalysis({trade_type:'sell',deals}, '2026-12-16', FX, '',
+    {postText:'分别出两台', nqFio:api.parseNqFio(raw)});
+  assert.equal(multi.fioWarning,null);
+  const cached = api.evaluateTradeAnalysis({trade_type:'sell',deals:deals.slice(0,1)}, '2026-12-16', FX, '',
+    {postText:'出 VPS', reportTypes:['NQ']});
+  assert.equal(cached.fioWarning,null);
+  const result = fioCard(raw,{pitfalls:['硬盘性能差','钻石盘','硬盘故障待处理']});
+  assert.equal(result.pitfalls.length,2);
+  assert.ok(result.pitfalls.includes('硬盘故障待处理'));
+  assert.ok(result.pitfalls.some(p=>p.startsWith('钻石盘')));
+});
+
 test('TQ carrier table validates all plain networks and rejects unrelated hosts and partial matches', () => {
   const table = {type:'TQ',url:'https://tcpquality.org/r/sample',text:'IPv4回程 三网概览 电信 / 联通 / 移动 北京 163 250ms 0% / 4837 215ms 0% / CMI 237ms 3%'};
   const specs = {route_tags:['163','4837','CMI'],route_tier:'direct',route_source:'report'};
